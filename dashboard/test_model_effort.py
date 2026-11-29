@@ -65,10 +65,15 @@ class EffortTests(unittest.TestCase):
         self.assertEqual(self.args("claude-cli-opus-48", "high"), ["--effort", "high"])
         self.assertEqual(self.args("claude-cli-fable", "ultra"), ["--effort", "max"])
 
-    def test_haiku_gemini_ollama_disable_effort(self):
-        for pid in ("claude-cli-haiku", "gemini", "ollama", "ollama-small"):
+    def test_haiku_ollama_disable_effort(self):
+        for pid in ("claude-cli-haiku", "ollama", "ollama-small"):
             self.assertFalse(self.scope["_provider_supports_effort"](pid))
         self.assertEqual(self.args("claude-cli-haiku", "max"), [])
+
+    def test_gemini_hydrogen_offers_low_through_xhigh(self):
+        # Antigravity's Gemini 4 Hydrogen: the dial picks the slug's effort suffix.
+        levels = [l["id"] for l in self.scope["_provider_effort_levels"]("gemini")]
+        self.assertEqual(levels, ["", "low", "medium", "high", "xhigh"])
 
     def test_auto_overrides_global_and_absent_inherits(self):
         self.assertEqual(self.args("codex", ""), [])
@@ -120,10 +125,19 @@ class EffortTests(unittest.TestCase):
                 self.assertEqual(args[-1], expected)
 
     def test_gemini_model_is_passed_to_subprocess(self):
+        # The runner builds argv with agy_cli.build_argv from the turn's
+        # Hydrogen slug (_agy_turn_model), and hands that argv to Popen.
+        import agy_cli
         runner = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "ask_gemini_cli_stream")
+        calls = {ast.unparse(n.func) for n in ast.walk(runner) if isinstance(n, ast.Call)}
+        self.assertIn("_agy.build_argv", calls)
+        self.assertIn("_agy_turn_model", calls)
         popen = next(n for n in ast.walk(runner) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "Popen")
-        args = eval(compile(ast.Expression(popen.args[0]), str(BRIDGE), "eval"), dict(self.scope, exe="gemini"))
-        self.assertEqual(args[args.index("--model") + 1], "auto-gemini-3")
+        self.assertEqual(ast.unparse(popen.args[0]), "argv")
+        model = self.scope["PROVIDERS"]["gemini"]["model"]
+        self.assertTrue(agy_cli.is_hydrogen(model))
+        args = agy_cli.build_argv("agy", model)
+        self.assertEqual(args[args.index("--model") + 1], model)
 
     def test_claude_aliases_and_intentional_pins_remain(self):
         providers = self.scope["PROVIDERS"]

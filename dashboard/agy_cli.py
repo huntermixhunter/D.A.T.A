@@ -72,7 +72,9 @@ HYDROGEN_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-hydrogen-(low|medium|high|xhi
 HYDROGEN_EFFORTS = ("low", "medium", "high", "xhigh")
 # When the effort dial is on Auto, take the first of these that is listed.
 _DEFAULT_EFFORT_ORDER = ("high", "medium", "xhigh", "low", "max")
-_SLUG_RE = re.compile(r"^\s*([a-z0-9][a-z0-9.\-]*[a-z0-9])\s{2,}(\S.*?)\s*$", re.I)
+# `agy models` prints `<slug>\t<display name>` (v1.5.20); the docs show the
+# same table padded with spaces. Accept a tab or a run of two or more spaces.
+_SLUG_RE = re.compile(r"^\s*([a-z0-9][a-z0-9.\-]*[a-z0-9])(?:[ ]*\t\s*|[ ]{2,})(\S.*?)\s*$", re.I)
 
 
 def is_hydrogen(slug: str) -> bool:
@@ -167,8 +169,11 @@ def list_models(exe: str, env: dict | None = None, timeout: float = 25.0):
     except OSError as e:
         return [], None, f"agy models failed to start: {e}"
     slugs = [s for s, _ in parse_models(r.stdout)]
-    if r.returncode == 0 and slugs:
-        return slugs, True, ""
+    # The listing only works with a session, so a clean exit proves sign-in
+    # even if a future output format defeats the parser (DATA then keeps its
+    # default Hydrogen slug).
+    if r.returncode == 0 and not SIGNED_OUT_RE.search(f"{r.stderr}\n{r.stdout}"):
+        return slugs, True, "" if slugs else "agy models: no model lines recognised"
     err = (r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}"
     if SIGNED_OUT_RE.search(f"{r.stderr}\n{r.stdout}"):
         return [], False, err

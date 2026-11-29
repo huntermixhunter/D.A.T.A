@@ -70,6 +70,18 @@ MODELS_FREE = textwrap.dedent("""\
     gemini-3.8-flash-high          Gemini 3.8 Flash (High)
     gemini-3.8-flash-medium        Gemini 3.8 Flash (Medium)
     """)
+# Real stdout from v1.5.20 on a free personal account (captured 2026-11-29):
+# slug and display name are separated by ONE TAB, not padded with spaces.
+MODELS_REAL = ("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+               "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+               "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+               "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+               "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n"
+               "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n"
+               "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+               "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n"
+               "claude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)\n"
+               "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n")
 # Real stderr from v1.5.20 with no session (captured 2026-11-29).
 SIGNED_OUT_MODELS = ("Fetching available models...\n"
                      "Error: Please sign in to view available models. "
@@ -117,6 +129,12 @@ class Models(unittest.TestCase):
         self.assertNotIn("fetching", " ".join(slugs))
         self.assertEqual(dict(agy.parse_models(MODELS_PRO))["gemini-4-hydrogen-low"],
                          "Gemini 4 Hydrogen (Low)")
+
+    def test_real_tab_separated_output(self):
+        models = agy.parse_models(MODELS_REAL)
+        self.assertEqual(len(models), 10)
+        self.assertEqual(models[0], ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"))
+        self.assertEqual(agy.pick_hydrogen([s for s, _ in models]), "gemini-4-hydrogen-high")
 
     def test_free_tier_picks_hydrogen_high(self):
         slugs = [s for s, _ in agy.parse_models(MODELS_FREE)]
@@ -172,6 +190,15 @@ class ListModels(unittest.TestCase):
         slugs, signed_in, err = self._run(1, "", SIGNED_OUT_MODELS)
         self.assertEqual((slugs, signed_in), ([], False))
         self.assertIn("sign in", err)
+
+    def test_real_listing_and_unparseable_success(self):
+        slugs, signed_in, _ = self._run(0, MODELS_REAL)
+        self.assertTrue(signed_in)
+        self.assertIn("gemini-4-hydrogen-low", slugs)
+        # A clean exit still proves the session if the format ever changes.
+        slugs, signed_in, err = self._run(0, "some new layout\n")
+        self.assertEqual((slugs, signed_in), ([], True))
+        self.assertTrue(err)
 
     def test_unknown_on_other_errors(self):
         self.assertIsNone(self._run(1, "", "dial tcp: no such host")[1])
