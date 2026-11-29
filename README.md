@@ -93,9 +93,10 @@ Pick the agent for the main channel from the panel-header dropdown.
 - **An AI provider CLI** — the bridge talks to whichever you have installed:
   - [Claude Code](https://docs.claude.com/en/docs/claude-code) (recommended) —
     the command-line tool, **not** the Claude Desktop app (see note below)
-  - OpenAI Codex CLI, Gemini CLI, or a local [Ollama](https://ollama.com) model
-- **[Node.js](https://nodejs.org) (LTS)** — required for the Claude Code, Codex,
-  and Gemini CLIs, which install via `npm`. Not needed for Ollama-only setups.
+  - OpenAI Codex CLI, Google's Antigravity CLI (Gemini), Grok Build, or a local
+    [Ollama](https://ollama.com) model
+- **[Node.js](https://nodejs.org) (LTS)**, required for the Claude Code and Codex
+  CLIs, which install via `npm`. Not needed for Antigravity, Grok Build or Ollama.
 - A modern browser
 
 Works on **Windows**, **macOS**, **Linux**, and **Chromebooks** (via the built-in
@@ -271,7 +272,7 @@ channel offers — no config files, no restart.
 > ```
 > It affects only your own user account and is safe.
 | **Codex** (GPT-6 Astra · Sol · Luna) | `npm i -g @openai/codex`, then `codex login` | Your ChatGPT subscription |
-| **Gemini 3** | `npm i -g @google/gemini-cli`, then log in on first run | Google free tier / account |
+| **Gemini 4 Hydrogen** (Antigravity CLI) | Official installer: `irm https://antigravity.google/cli/install.ps1 \| iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh \| bash`, then run `agy` once to sign in | Free with a personal Google account |
 | **Grok Build** (xAI) | Official installer: `irm https://x.ai/cli/install.ps1 \| iex` (Windows) or `curl -fsSL https://x.ai/cli/install.sh \| bash`, then `grok login` | Your SuperGrok or X Premium+ subscription |
 | **Ollama** (local models) | Install [Ollama](https://ollama.com), then `ollama pull qwen2.5-coder:7b` | Free — runs on your hardware |
 

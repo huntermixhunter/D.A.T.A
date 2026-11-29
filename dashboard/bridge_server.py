@@ -1395,12 +1395,20 @@ PROVIDERS = {
         "executables": ["codex", "codex.exe", "codex.cmd"],
         "install_hint": "npm i -g @openai/codex   (then run `codex login`)",
     },
+    # Google's Antigravity CLI (`agy`) on a free personal Google account. The
+    # id stays "gemini" so saved choices, failover settings and standing
+    # orders keep working; Gemini CLI itself stopped serving free sign-ins on
+    # 2026-06-18. Pinned to the free-tier model, Gemini 4 Hydrogen (Captain's
+    # call, 2026-11-29); the boot model refresh moves it to the newest
+    # Hydrogen generation `agy models` lists. See agy_cli.py.
     "gemini": {
-        "label":       "Gemini 3 Auto (Google, latest available)",
-        "model":       "auto-gemini-3",
+        "label":       "Gemini 4 Hydrogen (Google, free tier)",
+        "model":       "gemini-4-hydrogen-high",
+        "display":     "Gemini 4 Hydrogen",
         "kind":        "subprocess",
-        "executables": ["gemini", "gemini.exe", "gemini.cmd"],
-        "install_hint": "npm i -g @google/gemini-cli   (free tier on Google AI Studio)",
+        "executables": ["agy", "agy.exe"],
+        "install_hint": "Install the Antigravity CLI (type `install gemini` here), then `gemini login` "
+                        "with a personal Google account. Free tier.",
     },
     # xAI Grok Build CLI on a SuperGrok / X Premium+ subscription. "model" is
     # filled at boot by the model refresh from `grok models` (the account's own
@@ -1624,6 +1632,11 @@ def _provider_executable(provider_id: str) -> str:
     # running process does not see until DATA restarts.
     if base_name == "grok":
         install_dirs.insert(0, _grok_home() / "bin")
+    # Antigravity's installer drops agy.exe in %LOCALAPPDATA%\agy\bin
+    # (~/.local/bin on macOS/Linux) and adds it to the USER PATH, which this
+    # already-running process does not see until DATA restarts.
+    if base_name == "agy":
+        install_dirs[:0] = _agy.install_dirs(home)
     for d in install_dirs:
         if not d.exists(): continue
         for suffix in (".exe", ".cmd", ".bat", ""):
@@ -1698,10 +1711,19 @@ def _grok_home() -> Path:
     return Path(os.environ.get("GROK_HOME") or (Path.home() / ".grok"))
 
 
+import agy_cli as _agy   # noqa: E402  (Antigravity CLI logic for the Gemini brain)
+
+# Antigravity keeps its Google sign-in in the OS keyring (Windows Credential
+# Manager, macOS Keychain, Secret Service), so there is no credential file to
+# read. DATA records the last PROVEN state instead: a successful `agy models`
+# listing or chat turn means signed in; "Authentication required" means not.
+# The file holds only {signed_in, checked, source}: no token, no account.
+_AGY_SESSION_FILE = PROJECT_DIR / "agy_session.json"
+
 _CLI_CRED_FILES = {
     "claude-cli": Path.home() / ".claude" / ".credentials.json",
     "codex":      Path.home() / ".codex" / "auth.json",
-    "gemini":     Path.home() / ".gemini" / "oauth_creds.json",
+    "gemini":     _AGY_SESSION_FILE,
     "grok":       _grok_home() / "auth.json",
 }
 
@@ -1774,18 +1796,95 @@ def _codex_cli_authenticated() -> bool:
     return False
 
 
-def _gemini_cli_authenticated() -> bool:
-    """True if the Gemini CLI is signed in. Gemini writes OAuth creds to
-    ~/.gemini/oauth_creds.json on sign-in."""
+def _agy_session_state() -> dict:
+    """{signed_in, checked, source} from the last proven Antigravity check,
+    or {} when DATA has never checked on this machine."""
     try:
-        cred = Path.home() / ".gemini" / "oauth_creds.json"
-        if cred.is_file():
-            data = json.loads(cred.read_text(encoding="utf-8", errors="replace"))
-            if data.get("access_token") or data.get("refresh_token"):
-                return True
-    except Exception:
-        pass
-    return False
+        data = json.loads(_AGY_SESSION_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and "signed_in" in data else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _agy_record_session(signed_in: bool, source: str) -> None:
+    """Persist a proven sign-in state. Rewrites the file only when the state
+    flips or the last write is over an hour old, so busy chats do not touch
+    the disk every turn. A rewrite changes the file mtime, which busts the
+    cached auth probe (see _CLI_CRED_FILES)."""
+    prev = _agy_session_state()
+    now = int(time.time())
+    if prev.get("signed_in") == bool(signed_in) and now - int(prev.get("checked") or 0) < 3600:
+        return
+    try:
+        tmp = _AGY_SESSION_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"signed_in": bool(signed_in), "checked": now,
+                                   "source": source}), encoding="utf-8")
+        os.replace(tmp, _AGY_SESSION_FILE)
+    except OSError as e:
+        log.warning(f"[AGY] could not record sign-in state: {e}")
+    if prev.get("signed_in") != bool(signed_in):
+        log.info(f"[AGY] sign-in state -> {'signed in' if signed_in else 'signed out'} ({source})")
+
+
+def _agy_child_env() -> dict:
+    return _agy.child_env()
+
+
+def _agy_probe_and_record(source: str = "models"):
+    """Run the free `agy models` listing, record what it proves, and keep the
+    listed models for the Hydrogen pick. Returns True/False, or None when the
+    answer is unknown (offline, timeout)."""
+    exe = _provider_executable("gemini")
+    if not exe:
+        return None
+    slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
+    if signed_in is not None:
+        _agy_record_session(signed_in, source)
+    if slugs:
+        _MODEL_REFRESH.set("gemini", {"models": slugs, "checked": int(time.time())})
+        _apply_gemini_models(slugs)
+        _refresh_connector_models()
+        _MODEL_REFRESH.save()
+    elif err:
+        log.info(f"[AGY] models check: {err[:160]}")
+    return signed_in
+
+
+_agy_probe_lock = threading.Lock()
+_agy_probe_last = 0.0
+
+
+def _agy_probe_async() -> None:
+    """Start a background `agy models` check, at most one every two minutes.
+    Used when DATA has no recorded state yet, so a page load never waits on
+    a subprocess."""
+    global _agy_probe_last
+    if time.time() - _agy_probe_last < 120 or not _agy_probe_lock.acquire(blocking=False):
+        return
+    _agy_probe_last = time.time()
+
+    def _run():
+        try:
+            _agy_probe_and_record("startup")
+        except Exception as e:
+            log.warning(f"[AGY] background sign-in check failed: {e}")
+        finally:
+            _agy_probe_lock.release()
+    threading.Thread(target=_run, daemon=True, name="agy-probe").start()
+
+
+def _gemini_cli_authenticated() -> bool:
+    """True if the Antigravity CLI (DATA's Gemini brain) is signed in, from
+    the last proven state (see _AGY_SESSION_FILE). A saved setting that moves
+    agy onto API-key billing reads as NOT signed in, on purpose: DATA runs
+    Gemini on the free Google sign-in only."""
+    if _agy.settings_problem():
+        return False
+    state = _agy_session_state()
+    if not state:
+        _agy_probe_async()
+        return False
+    return bool(state.get("signed_in"))
 
 
 _GROK_TOKEN_KEYS = ("access_token", "refresh_token", "id_token", "accesstoken", "refreshtoken")
@@ -2004,6 +2103,11 @@ def _cli_logged_in(family: str):
     pid = cli_console.FAMILIES.get(family, {}).get("provider", "")
     exe = _provider_executable(pid) if pid else ""
     _bust_auth_cache()
+    if exe and family == "gemini":
+        ok = _agy_probe_and_record("console")
+        _bust_auth_cache()
+        if ok is not None:
+            return ok and not _agy.settings_problem()
     if exe and family in ("claude", "codex"):
         argv = [exe, "auth", "status", "--json"] if family == "claude" else [exe, "login", "status"]
         try:
@@ -2081,10 +2185,13 @@ CONNECTOR_CATALOG = [
      "login_cmd": "codex login",
      "blurb": "GPT-6 models through your ChatGPT subscription.",
      "provider_ids": ["codex", "codex-sol", "codex-luna", "codex-mini"]},
-    {"id": "gemini", "name": "Gemini CLI (Google)", "models": "Gemini 3 Auto (3.1 Pro when available)",
-     "install_cmd": "npm i -g @google/gemini-cli", "install_url": "https://github.com/google-gemini/gemini-cli",
-     "login_cmd": "gemini  (then sign in)",
-     "blurb": "Google Gemini 3 auto routing through Gemini CLI; free tier available.",
+    {"id": "gemini", "name": "Antigravity CLI (Google Gemini)", "models": "Gemini 4 Hydrogen (free tier)",
+     # Google's official installer script, per OS. The exact string is the
+     # only Antigravity command /llm/install will run.
+     "install_cmd": _agy.install_shell_cmd(), "install_url": _agy.DOCS_URL,
+     "login_cmd": "gemini login",
+     "blurb": "Google's Gemini 4 Hydrogen through the Antigravity CLI. Free with a personal "
+              "Google account; DATA never uses a paid Gemini API key or AI credits.",
      "provider_ids": ["gemini"]},
     {"id": "grok", "name": "Grok Build (xAI)", "models": "Latest Grok (list loads after sign-in)",
      # Not an npm package: xAI's official installer script, per OS. The exact
@@ -2418,6 +2525,18 @@ def _apply_grok_models(ids: list, default: str) -> None:
         p["display"] = _mrefresh.grok_label(newest)
 
 
+def _apply_gemini_models(slugs: list) -> None:
+    """Point the Gemini brain at the newest Hydrogen generation the account
+    lists. Hydrogen only, never Neon/Carbon/Orchestrator (free tier only)."""
+    p = PROVIDERS.get("gemini")
+    if not p:
+        return
+    pick = _agy.pick_hydrogen(slugs) or _agy.DEFAULT_MODEL
+    p["model"] = pick
+    p["label"] = f"{_agy.label(pick)} (Google, free tier)"
+    p["display"] = _agy.label(pick)
+
+
 def _refresh_connector_models() -> None:
     """Rebuild the 'models' line on each AI Connectors card from live data."""
     for c in CONNECTOR_CATALOG:
@@ -2441,6 +2560,8 @@ def _refresh_connector_models() -> None:
                 c["models"] = f"{_mrefresh.grok_label(newest)}{extra}"
             else:
                 c["models"] = "Latest Grok (list loads after sign-in)"
+        elif c["id"] == "gemini":
+            c["models"] = f"{_agy.label(PROVIDERS.get('gemini', {}).get('model', ''))} (free tier)"
 
 
 def _model_refresh_summary() -> dict:
@@ -2503,6 +2624,26 @@ def _run_model_refresh(network: bool) -> dict:
         after = PROVIDERS.get("grok", {}).get("model", "")
         if after and after != before:
             changes.append(f"grok: {before or '(CLI default)'} -> {after}")
+
+        # Gemini (Antigravity): the free model listing doubles as the sign-in
+        # check, because agy keeps its session in the OS keyring.
+        gm = _MODEL_REFRESH.get("gemini", {}) or {}
+        exe = _provider_executable("gemini") if network else ""
+        if exe:
+            slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
+            if signed_in is not None:
+                _agy_record_session(signed_in, "models")
+            if slugs:
+                gm = {"models": slugs, "checked": int(time.time())}
+                _MODEL_REFRESH.set("gemini", gm)
+                errors.pop("gemini", None)
+            else:
+                errors["gemini"] = err
+        before = PROVIDERS.get("gemini", {}).get("model", "")
+        _apply_gemini_models(gm.get("models") or [])
+        after = PROVIDERS.get("gemini", {}).get("model", "")
+        if after != before:
+            changes.append(f"gemini: {before} -> {after}")
 
         _refresh_connector_models()
         now = int(time.time())
@@ -4326,7 +4467,7 @@ def _load_soul(mode: str = "api") -> str:
         f"Search broadly, then present the distinct threads for the user to pick.\n\n"
         f"**CLI-mode escape hatch**: if no `search_history` tool is registered in your "
         f"current toolset (i.e. you are running through the Claude Code CLI, Codex CLI, or "
-        f"Gemini CLI), curl the bridge endpoint instead via your built-in shell tool:\n"
+        f"Antigravity CLI), curl the bridge endpoint instead via your built-in shell tool:\n"
         f"  `curl -s \"http://localhost:{PORT}/search-history?query=YOUR+TERMS&k=5&scope=current\"`\n"
         f"Same code path, plain-text response. Use `scope=all` to search every pane.\n\n"
         f"## YOUTUBE — uploading and editing videos (MULTI-ACCOUNT)\n"
@@ -4343,7 +4484,7 @@ def _load_soul(mode: str = "api") -> str:
         f"**Quota cost**: upload = 1,600 units (~6/day max at default quota); "
         f"update + thumbnail = 50 units each. Don't upload speculatively.\n\n"
         f"**CLI-mode escape hatch for YouTube**: if you are running through the "
-        f"Claude Code CLI / Codex CLI / Gemini CLI and these tools aren't in your "
+        f"Claude Code CLI / Codex CLI / Antigravity CLI and these tools aren't in your "
         f"toolset, curl the bridge endpoints instead via your built-in shell tool. "
         f"All accept JSON bodies; results come back as plain text. Use single-quotes "
         f"on the outside and escape inner double-quotes if your shell needs it:\n"
@@ -9526,15 +9667,85 @@ def ask_codex_cli_stream(message: str, project_path: str, send_sse) -> None:
     send_sse('done', '')
 
 
+def _agy_turn_model() -> str:
+    """Hydrogen slug for this turn, with DATA's effort dial applied (Auto
+    keeps the refreshed default, normally High)."""
+    base = PROVIDERS.get("gemini", {}).get("model", "")
+    if not _agy.is_hydrogen(base):
+        base = _agy.DEFAULT_MODEL
+    listed = (_MODEL_REFRESH.get("gemini", {}) or {}).get("models") or []
+    return _agy.with_effort(base, _effective_provider_effort(), listed)
+
+
+def _agy_ready_for_turn() -> bool:
+    """Gate before spawning a Gemini turn. A recorded signed-in state is
+    trusted (a turn that hits a lapsed session is stopped and reported). A
+    signed-out or missing record is re-checked with the free model listing
+    first, because the Captain may have just signed in from the terminal."""
+    if _agy_session_state().get("signed_in"):
+        return True
+    return bool(_agy_probe_and_record("turn"))
+
+
+_agy_watch_lock = threading.Lock()
+
+
+def _agy_watch_sign_in(limit_s: float = 600.0, every_s: float = 8.0) -> None:
+    """After `gemini login` opens the Antigravity terminal, poll the free
+    model listing until the sign-in lands (or ten minutes pass), so the brain
+    unlocks and the sign-in banner clears with nothing else to click."""
+    if not _agy_watch_lock.acquire(blocking=False):
+        return
+
+    def _run():
+        global _PENDING_CLI_AUTH
+        try:
+            deadline = time.time() + limit_s
+            while time.time() < deadline:
+                time.sleep(every_s)
+                if _agy_probe_and_record("login"):
+                    _bust_auth_cache()
+                    if _PENDING_CLI_AUTH and \
+                            cli_console.family_for_provider(_PENDING_CLI_AUTH) == "gemini" and \
+                            not str(ACTIVE_PROVIDER).startswith("ollama"):
+                        _PENDING_CLI_AUTH = ""
+                    log.info("[AGY] sign-in detected after the console login")
+                    return
+        except Exception as e:
+            log.warning(f"[AGY] sign-in watch failed: {e}")
+        finally:
+            _agy_watch_lock.release()
+    threading.Thread(target=_run, daemon=True, name="agy-login-watch").start()
+
+
 def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     """
-    Google Gemini CLI runner. Pipes prompt via stdin.
-    Uses free-tier Google AI Studio auth (gemini login).
+    Gemini brain on Google's Antigravity CLI (`agy`), headless stream-json.
+    The prompt goes in on stdin as one stream-json message (no Windows 32 KB
+    argv limit); replies stream back as step_update text deltas, parsed by
+    agy_cli.StreamParser. Free Google sign-in only: billing env vars are
+    stripped, AI-credit overage use is forced off on every run, and a saved
+    API-key setting refuses the turn before anything is spawned.
     """
     global _session_turns
     exe = _provider_executable("gemini")
     if not exe:
-        send_sse('token', "Gemini CLI is not installed, Captain. Run: npm i -g @google/gemini-cli")
+        send_sse('token', "The Antigravity CLI (DATA's Gemini brain) is not installed, Captain. "
+                          "Type `install gemini` here, or install it from Settings > AI Connectors.")
+        send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+        send_sse('done', '')
+        return
+    # Money gate, checked fresh every turn rather than through the cached probe.
+    problem = _agy.settings_problem()
+    if problem:
+        log.warning(f"[AGY] refused turn: {problem}")
+        send_sse('token', f"{problem} DATA runs Gemini on the free Google sign-in only, Captain, "
+                          "so it will not use that. Remove the setting, then try again.")
+        send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+        send_sse('done', '')
+        return
+    if not _agy_ready_for_turn():
+        _emit_login_needed(send_sse, "gemini")
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
@@ -9543,82 +9754,147 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     prompt = _build_history_prompt(message, project_path)
     full_input = soul + "\n\n---\n\n" + prompt
 
-    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY")}
-    env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --no-deprecation").strip()
-    send_sse('thinking', "*Gemini Mode — invoking Google AI Studio*")
-    log.info(f"[GEMINI] subprocess starting prompt_len={len(full_input)}")
+    model = _agy_turn_model()
+    argv = _agy.build_argv(exe, model, read_only=_turn_read_only())
+    effort_word = model.rsplit("-", 1)[-1]
+    send_sse('thinking', f"*Gemini Mode ({_agy.label(model)}, {effort_word} effort): "
+                         f"invoking Antigravity, free tier*")
+    log.info(f"[AGY] subprocess starting model={model} read_only={_turn_read_only()} "
+             f"prompt_len={len(full_input)}")
 
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         proc = subprocess.Popen(
-            # --yolo: auto-approve tool calls; --skip-trust: bypass the trusted-
-            # folders check that otherwise demotes us back to "default" approval
-            # mode and refuses to run headlessly in untrusted cwd.
-            [exe, "--model", PROVIDERS["gemini"]["model"], "--yolo", "--skip-trust"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=env,
+            cwd=_active_cwd(), env=_agy_child_env(), **kw,
         )
         _register_active_proc(proc)
-    except FileNotFoundError:
-        send_sse('token', "Gemini executable found at startup but failed to launch, Captain.")
+    except OSError as e:
+        send_sse('token', f"The Antigravity CLI failed to launch, Captain ({e}).")
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
 
-    # Gemini CLI sometimes closes stdin before we finish writing (especially on
-    # Windows with large prompts) — that surfaces as [Errno 22] Invalid argument.
-    # Push stdin write to a thread and swallow pipe errors so the real reason
-    # comes through stderr below instead of crashing the dispatch.
+    # stderr is read line by line: with no session agy prints "Authentication
+    # required" and then WAITS a minute for a pasted code, so a block read
+    # would never return. The first such line stops the turn at once.
+    from collections import deque
+    stderr_tail = deque(maxlen=128)
+    auth_hit = threading.Event()
+
+    def drain_stderr():
+        try:
+            for ln in iter(proc.stderr.readline, ""):
+                if auth_hit.is_set():
+                    continue
+                if _agy.AUTH_REQUIRED_RE.search(ln):
+                    auth_hit.set()
+                    log.warning("[AGY] CLI asked for a sign-in mid-turn; stopping it")
+                    _kill_proc_tree(proc)
+                    continue
+                stderr_tail.append(ln)
+        except (OSError, ValueError):
+            pass
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    # The prompt is one stream-json line. stdin stays open until the result
+    # event arrives: closing it ends the agy session.
     def _feed_stdin():
         try:
-            proc.stdin.write(full_input)
+            proc.stdin.write(_agy.user_message(full_input))
+            proc.stdin.flush()
         except (OSError, ValueError) as ex:
-            log.warning(f"[GEMINI] stdin write failed: {ex!r}")
-        finally:
-            try: proc.stdin.close()
-            except Exception: pass
+            log.warning(f"[AGY] stdin write failed: {ex!r}")
     threading.Thread(target=_feed_stdin, daemon=True).start()
 
-    final_text = ""
-    for line in proc.stdout:
-        final_text += line
-        send_sse('token', line)
-    proc.wait()
+    parser = _agy.StreamParser()
+    terminal_received = False
+    stream_error = ""
+    try:
+        for line in proc.stdout:
+            for kind, val in parser.feed(line):
+                if kind == "token":
+                    send_sse('token', val)
+                elif kind == "thinking":
+                    send_sse('thinking', val)
+                elif kind == "tool":
+                    _note_tool_use(f"agy:{val}")
+                elif kind == "result":
+                    terminal_received = True
+            if terminal_received:
+                break   # one prompt, one result: the turn is complete
+    except Exception as e:
+        log.warning(f"[AGY] stream read failed: {e}")
+        stream_error = f"stream error: {e}"
+    finally:
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
     preempted    = getattr(proc, "_preempted", False)
     user_stopped = getattr(proc, "_user_stopped", False)
-    was_killed = ((proc.returncode is not None and proc.returncode < 0) and not preempted) or user_stopped
+    auth_required = auth_hit.is_set()
+    was_killed = ((proc.returncode is not None and proc.returncode < 0)
+                  and not preempted and not terminal_received and not auth_required) or user_stopped
     _unregister_active_proc(proc)
-    stderr = proc.stderr.read().strip()
-    log.info(f"[GEMINI] done exit={proc.returncode} final_len={len(final_text)} preempted={preempted} stderr={stderr[:200]!r}")
+    stderr_thread.join(timeout=0.5)
+    stderr = "".join(list(stderr_tail)).strip()
+    final_text = parser.final_text()
+    status = parser.status
+    error_text = stream_error
+    if status and status != "SUCCESS":
+        error_text = parser.error or error_text or f"Antigravity ended the turn ({status})."
+    usage = parser.usage()
+    log.info(f"[AGY] done exit={proc.returncode} status={status or '-'} final_len={len(final_text)} "
+             f"in={usage['input_tokens']} out={usage['output_tokens']} preempted={preempted} "
+             f"auth_required={auth_required} error={error_text[:160]!r} stderr={stderr[-200:]!r}")
 
     if preempted:
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
 
-    gemini_auth_failed = False
     gemini_handed_off = False
     if was_killed:
         msg = "Aborted, Captain."
         if not final_text:
             send_sse('token', msg); final_text = msg
-    elif (proc.returncode not in (0, None) or not final_text.strip()) and \
-            cli_console.looks_logged_out("gemini", f"{stderr}\n{final_text[-2000:]}"):
-        # Gemini exits non-zero with an "auth method" / credentials error when it
-        # has never been signed in (or its OAuth grant lapsed).
-        gemini_auth_failed = True
+    elif auth_required or (not final_text.strip() and
+                           cli_console.looks_logged_out("gemini", f"{error_text}\n{stderr}")):
+        # The session lapsed (or was signed out) since DATA last checked.
+        _agy_record_session(False, "turn")
         if final_text.strip():
             send_sse('token', "\n\n")
         final_text = _emit_login_needed(send_sse, "gemini")
-    elif not final_text.strip() and _failover.claim_limit_text(stderr):
-        # Gemini hit its quota and the backup model is taking the turn over,
+        error_text = error_text or "auth"
+    elif not final_text.strip() and _failover.claim_limit_text(f"{error_text}\n{stderr}"):
+        # The free quota ran out and the backup model is taking the turn over,
         # so this runner writes no history for it.
         gemini_handed_off = True
+        error_text = error_text or "quota limit"
     elif not final_text.strip():
-        fallback = stderr or "Gemini returned no output, Captain."
-        send_sse('token', fallback); final_text = fallback
+        fallback = error_text.strip() or stderr[-1500:] or "Gemini returned no output, Captain."
+        send_sse('token', fallback)
+        final_text = fallback
+        error_text = error_text or "no output"
 
-    if not was_killed and not gemini_auth_failed and not gemini_handed_off:
+    if terminal_received and status == "SUCCESS":
+        _agy_record_session(True, "turn")
+
+    if not was_killed and not error_text and not gemini_handed_off:
         conversation_history.append({"role": "user",      "content": message})
         conversation_history.append({"role": "assistant", "content": final_text.strip()})
         if len(conversation_history) > MAX_HISTORY:
@@ -9626,8 +9902,19 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
         _save_history(conversation_history)
         _session_turns += 1
 
-    _log_usage(_empty_usage_meta(_current_provider_id()), message)
-    send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+    fresh_in = max(0, usage["input_tokens"] - usage["cache_read_tokens"])
+    usage_meta = _empty_usage_meta(_current_provider_id())
+    usage_meta.update({
+        "input_tokens":      fresh_in,
+        "output_tokens":     usage["output_tokens"],
+        "cache_read_tokens": usage["cache_read_tokens"],
+        "models": [{"model": model, "input_tokens": fresh_in,
+                    "output_tokens": usage["output_tokens"],
+                    "cache_read_tokens": usage["cache_read_tokens"],
+                    "cache_write_tokens": 0, "cost_usd": 0.0}],
+    })
+    _log_usage(usage_meta, message)
+    send_sse('meta', json.dumps(usage_meta))
     send_sse('done', '')
 
 
@@ -12558,6 +12845,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/console/terminal" or spec["mode"] == "terminal":
             ok, msg = cli_console.open_terminal(argv, spec["family"])
             log.info(f"[console] terminal {'opened' if ok else 'FAILED'} for {spec['label']!r}")
+            if ok and spec["family"] == "gemini" and spec["action"] == "login":
+                _agy_watch_sign_in()
             self._json({"terminal": True, "ok": ok, "message": msg,
                         "label": spec["label"], "family": spec["family"]})
             return

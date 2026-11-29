@@ -5,7 +5,11 @@ that catalog advertises it. Claude aliases stay with the installed CLI.
 """
 import json
 import os
+import re
 from pathlib import Path
+
+# Antigravity Hydrogen slugs carry the effort level: gemini-4-hydrogen-high.
+_HYDROGEN_RE = re.compile(r"^gemini-\d+(?:\.\d+)*-hydrogen-(?:low|medium|high|xhigh|max)$")
 
 
 EFFORT_LEVELS = [
@@ -58,6 +62,9 @@ def effort_levels(provider_id, model, catalog):
         allowed.update({"low", "medium", "high", "xhigh", "max"})
     elif provider_id.startswith("claude-cli") and model in {"claude-opus-4-6", "claude-sonnet-4-6"}:
         allowed.update({"low", "medium", "high", "max"})
+    elif provider_id == "gemini" and _HYDROGEN_RE.match(model or ""):
+        # Gemini 4 Hydrogen on Antigravity: Extra (xhigh) is its deepest level.
+        allowed.update({"low", "medium", "high", "xhigh"})
     return [dict(level) for level in EFFORT_LEVELS if level["id"] in allowed]
 
 

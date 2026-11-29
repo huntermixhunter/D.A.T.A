@@ -85,16 +85,18 @@ fi
 
 # 3. Check for an AI provider CLI
 FOUND=""
-for p in claude codex gemini grok ollama; do
+for p in claude codex agy grok ollama; do
     command -v "$p" >/dev/null 2>&1 && FOUND="$FOUND $p"
 done
+# The Antigravity CLI (DATA's Gemini brain) installs to ~/.local/bin.
+case "$FOUND" in *agy*) ;; *) [ -x "$HOME/.local/bin/agy" ] && FOUND="$FOUND agy" ;; esac
 # Grok Build's installer puts grok in ~/.grok/bin, which reaches PATH only in a
 # new shell.
 case "$FOUND" in *grok*) ;; *) [ -x "${GROK_HOME:-$HOME/.grok}/bin/grok" ] && FOUND="$FOUND grok" ;; esac
 if [ -n "$FOUND" ]; then
     echo "  [OK] AI provider(s) found:$FOUND"
 else
-    echo "  [!!] No AI provider CLI found (claude / codex / gemini / grok / ollama)."
+    echo "  [!!] No AI provider CLI found (claude / codex / agy / grok / ollama)."
     echo "      The dashboard will load, but chat needs one. Recommended:"
     echo "      https://docs.claude.com/en/docs/claude-code"
     echo "      NOTE: install the Claude Code COMMAND-LINE tool, not the"

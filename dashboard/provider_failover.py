@@ -113,9 +113,13 @@ _RESETS_RE = re.compile(
 #   Usage limit reached for all Pro models.
 #   Quota exceeded for quota metric 'Gemini 2.5 Pro Requests' ...
 #   [API Error: ... RESOURCE_EXHAUSTED ...]
+# Antigravity CLI (DATA's Gemini brain since 2026-11-29): the free tier has a
+# weekly quota and rate limit. Its wording is not documented, so this also
+# takes the generic quota / rate-limit / HTTP 429 phrasings.
 _GEMINI_LIMIT_RE = re.compile(
     r"reached your daily [^\n]{0,60}?quota|usage limit reached for all|quota exceeded for quota metric"
-    r"|RESOURCE_EXHAUSTED", re.I)
+    r"|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted|reached|limit)|exhausted (?:your|the) [^\n]{0,40}?quota"
+    r"|(?:weekly|daily) (?:limit|quota)|rate[ _-]?limit(?:ed)?|too many requests|\b429\b", re.I)
 # Grok Build plan limits (checked only against a turn that produced no reply):
 #   rate limit / usage limit reached / quota exceeded / HTTP 429
 _GROK_LIMIT_RE = re.compile(

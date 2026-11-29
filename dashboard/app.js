@@ -6947,7 +6947,7 @@ const PROVIDER_PILL_MAP = {
   'codex-sol':         { text: 'CODEX GPT-6 SOL',      cls: 'green'  },
   'codex-luna':        { text: 'CODEX GPT-6 LUNA',     cls: 'green'  },
   'codex-mini':        { text: 'CODEX GPT-6 LUNA',     cls: 'green'  },
-  'gemini':            { text: 'GOOGLE GEMINI 3',      cls: 'blue'   },
+  'gemini':            { text: 'GEMINI 4 HYDROGEN',    cls: 'blue'   },
   'grok':              { text: 'XAI GROK (LATEST)',    cls: 'orange' },
   'ollama':            { text: 'OLLAMA',               cls: 'purple' },
   'ollama-small':      { text: 'QWEN 3B (LOCAL)',      cls: 'teal'   },
@@ -7114,7 +7114,7 @@ const _consoleActive = new Map();
 // Cheap client-side pre-filter. The bridge does the real parsing; anything it
 // doesn't recognise comes back `not_command` and (without `!`) goes to the AI.
 const _CONSOLE_CANDIDATE =
-  /^\s*(!\S|\/(login|logout|status)\s*$|(claude|codex|gemini|grok|npm|install)(\s|$))/i;
+  /^\s*(!\S|\/(login|logout|status)\s*$|(claude|codex|gemini|agy|antigravity|grok|npm|install)(\s|$))/i;
 
 function _consoleEsc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
@@ -7175,7 +7175,7 @@ function _consoleSetState(card, label, cls) {
   card.state.className = `console-state ${cls || ''}`;
 }
 
-const _CONSOLE_NAMES = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', grok: 'Grok Build' };
+const _CONSOLE_NAMES = { claude: 'Claude Code', codex: 'Codex', gemini: 'Antigravity CLI', grok: 'Grok Build' };
 
 function _consoleHint(card, html) {
   const pinned = _isPinnedToBottom(card.winEl);

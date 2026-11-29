@@ -60,14 +60,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
-; AI provider CLIs. Claude Code, Codex and Gemini install via npm, so Node.js is
-; installed once and shared; Grok Build uses xAI's official installer and needs
-; no Node.js. Claude Code is the recommended default (ticked); the others are
-; optional. Pick any combination; each still needs a one-time sign-in.
-Name: "provider";        Description: "Claude Code — Anthropic (recommended)";  GroupDescription: "AI provider CLIs (Claude, Codex and Gemini install Node.js once; about 1-2 min, needs internet):"
-Name: "provider_codex";  Description: "Codex CLI — OpenAI";                     GroupDescription: "AI provider CLIs (Claude, Codex and Gemini install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
-Name: "provider_gemini"; Description: "Gemini CLI — Google";                    GroupDescription: "AI provider CLIs (Claude, Codex and Gemini install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
-Name: "provider_grok";   Description: "Grok Build: xAI (needs a SuperGrok or X Premium+ plan)"; GroupDescription: "AI provider CLIs (Claude, Codex and Gemini install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
+; AI provider CLIs. Claude Code and Codex install via npm, so Node.js is
+; installed once and shared; Grok Build (xAI) and the Antigravity CLI (Google,
+; runs Gemini) use their vendors' official installers and need no Node.js.
+; Claude Code is the recommended default (ticked); the others are optional.
+; Pick any combination; each still needs a one-time sign-in.
+Name: "provider";        Description: "Claude Code: Anthropic (recommended)";  GroupDescription: "AI provider CLIs (Claude and Codex install Node.js once; about 1-2 min, needs internet):"
+Name: "provider_codex";  Description: "Codex CLI: OpenAI";                      GroupDescription: "AI provider CLIs (Claude and Codex install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
+Name: "provider_gemini"; Description: "Gemini 4 Hydrogen via Antigravity CLI: Google (free with a personal Google account)"; GroupDescription: "AI provider CLIs (Claude and Codex install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
+Name: "provider_grok";   Description: "Grok Build: xAI (needs a SuperGrok or X Premium+ plan)"; GroupDescription: "AI provider CLIs (Claude and Codex install Node.js once; about 1-2 min, needs internet):"; Flags: unchecked
 
 [Files]
 ; The staged product tree (clean tracked files + the embedded runtime).
@@ -96,8 +97,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeVbs}"; WorkingDir: "{
 ; Install the bundled DATA-core skills using the embedded runtime (idempotent).
 Filename: "{app}\runtime\python\python.exe"; Parameters: """{app}\dashboard\install_skills.py"""; WorkingDir: "{app}"; StatusMsg: "Installing DATA-core skills..."; Flags: runhidden skipifdoesntexist
 ; Optional: install the selected AI provider CLIs (Node.js + any of Claude Code
-; / Codex / Gemini, plus Grok Build). Runs once with the chosen set, only if at
-; least one is ticked.
+; / Codex, plus Grok Build and the Antigravity CLI). Runs once with the chosen
+; set, only if at least one is ticked.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\setup_provider.ps1"" -Clis ""{code:GetSelectedClis}"""; StatusMsg: "Installing the selected AI provider CLIs (Node.js + CLIs)... this can take a minute."; Flags: waituntilterminated; Check: AnyProviderSelected
 ; Offer to launch DATA at the end.
 Filename: "{app}\{#AppExeVbs}"; Description: "Launch {#AppName} now"; Flags: postinstall nowait skipifsilent shellexec
