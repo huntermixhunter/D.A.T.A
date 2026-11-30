@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -183,11 +184,26 @@ class Models(unittest.TestCase):
 
     def test_init_model_check(self):
         for ok in ("gemini-4-hydrogen-high", "GEMINI-4-HYDROGEN-LOW", "gemini-4.1-hydrogen-xhigh",
-                   "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen", ""):
+                   "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen"):
             self.assertEqual(agy.model_problem(ok), "", ok)
         for bad in ("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-pro-orchestrator-neon",
                     "Gemini 4 Neon (High)", "gemini-4-hydrogen-max", "claude-opus-4-6-thinking"):
             self.assertIn("instead of Gemini Hydrogen", agy.model_problem(bad), bad)
+        # With --model set, init always names the model, so silence fails closed.
+        for empty in ("", "   ", None):
+            self.assertIn("did not say which model", agy.model_problem(empty))
+
+    def test_sign_in_check(self):
+        self.assertIsNone(agy.auth_problem(""))                       # not logged yet
+        self.assertIsNone(agy.auth_problem("I1129 server.go:1] Language server listening\n"))
+        self.assertEqual(agy.auth_problem("noise\n" + auth_log() + "more\n"), "")
+        self.assertEqual(agy.auth_problem(auth_log("Consumer")), "")
+        self.assertIn('signed in with "gemini_api_key"', agy.auth_problem(auth_log("gemini_api_key")))
+        self.assertIn('signed in with ""', agy.auth_problem(auth_log("")))
+        self.assertIn('Google Cloud project "proj-1"', agy.auth_problem(auth_log("consumer", "proj-1")))
+        # Any billed sign-in in the run refuses it, even after a free one.
+        self.assertTrue(agy.auth_problem(auth_log() + auth_log("enterprise_gateway")))
+        self.assertTrue(agy.auth_problem(auth_log("enterprise_gateway") + auth_log()))
 
     def test_label(self):
         self.assertEqual(agy.label("gemini-4-hydrogen-xhigh"), "Gemini 4 Hydrogen")
@@ -255,8 +271,22 @@ class MoneyGuards(unittest.TestCase):
         for k in (*agy.BILLING_ENV, "ANTHROPIC_API_KEY"):
             self.assertNotIn(k, env)
         self.assertEqual((env["PATH"], env["USERPROFILE"], env["NO_COLOR"]), ("p", "u", "1"))
-        for k in ("GEMINI_API_KEY", "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT"):
+        for k in ("GEMINI_API_KEY", "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT",
+                  "AGY_LLM_GATEWAY_URL", "AGY_BUSINESS_PAYGO_TIER", "CLOUDSDK_CORE_PROJECT"):
             self.assertIn(k, agy.BILLING_ENV)
+
+    def test_billing_env_families_are_stripped(self):
+        # Whole families go, including names agy has not shipped yet, in any case.
+        billing = ("AGY_LLM_GATEWAY_TIER_PRO", "AGY_SOMETHING_NEW", "GEMINI_DEFAULT_PROJECT",
+                   "google_cloud_project", "GOOGLE_VERTEX_BASE_URL", "CLOUDSDK_CORE_PROJECT",
+                   "GCLOUD_PROJECT", "VERTEXAI_PROJECT")
+        keep = ("PATH", "AGYX", "MY_GOOGLE_NOTE", "SYSTEMROOT", "HTTPS_PROXY")
+        for name in billing:
+            self.assertTrue(agy.is_billing_var(name), name)
+        for name in keep:
+            self.assertFalse(agy.is_billing_var(name), name)
+        env = agy.child_env({k: "x" for k in (*billing, *keep)})
+        self.assertEqual(sorted(k for k in env if k != "NO_COLOR"), sorted(keep))
 
     def test_settings_ok_cases(self):
         self.assertEqual(agy.settings_problem(self.path), "")       # no file
@@ -290,6 +320,24 @@ class MoneyGuards(unittest.TestCase):
             self._write(text)
             self.assertIn("API key", agy.settings_problem(self.path), text)
 
+    def test_cloud_project_settings_are_refused(self):
+        # The "Use a Google Cloud project" sign-in saves a gcp block; it bills
+        # the project while init still names Hydrogen.
+        for obj in ({"gcp": {"project": "my-proj", "location": "us-central1"}},
+                    {"gcp": "my-proj"},
+                    {"auth": {"quotaProject": "my-proj"}},
+                    {"adc_auth_mode": True},
+                    {"gcpProjects": ["a"]}):
+            self._write(obj)
+            self.assertIn("bill a Google Cloud project", agy.settings_problem(self.path), obj)
+        for obj in ({"gcp": {}}, {"gcp": None}, {"gcp": ""}, {"quotaProject": "  "},
+                    {"trustedWorkspaces": ["C:\\Users\\me"]}):
+            self._write(obj)
+            self.assertEqual(agy.settings_problem(self.path), "", obj)
+        # Broken JSON that shows a gcp block is named for what it is.
+        self._write('{"gcp": {"project": "my-proj"} "oops"')
+        self.assertIn("bill a Google Cloud project", agy.settings_problem(self.path))
+
     def test_unparseable_settings_fail_closed(self):
         self._write("{ not json")
         self.assertIn("could not be read", agy.settings_problem(self.path))
@@ -316,6 +364,9 @@ class MoneyGuards(unittest.TestCase):
         self.assertEqual(settings, {"useG1Credits": False})        # no deny rules on full turns
         self.assertIn("--disable-slash-commands", argv)
         self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--log-file", argv)
+        argv = agy.build_argv("agy.exe", "gemini-4-hydrogen-high", log_file="C:/t/turn.log")
+        self.assertEqual(argv[argv.index("--log-file") + 1], "C:/t/turn.log")
 
     def test_read_only_argv_denies_writes_and_commands(self):
         # Headless agy auto-approves workspace edits and safe commands, so a
@@ -324,13 +375,18 @@ class MoneyGuards(unittest.TestCase):
         # run_command were both refused ("matches a user-configured deny
         # rule") and no file appeared; without them the same write succeeded.
         # agy ignores a rule it cannot parse, so changing one needs a new
-        # live check.
+        # live check. read_url(*) and download_url(*) (added after Worf's
+        # review the same day) use the same documented form but could NOT be
+        # proven live: headless v1.5.20 offers no URL-reading tool at all, with
+        # or without them (only search_web). They stand guard for a release
+        # that adds one.
         argv = agy.build_argv("agy.exe", "gemini-4-hydrogen-high", read_only=True)
         self.assertNotIn("--dangerously-skip-permissions", argv)
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertIs(settings["useG1Credits"], False)
         self.assertEqual(settings["permissions"]["deny"],
-                         ["command(*)", "write_file(*)", "execute_url(*)", "mcp(*)"])
+                         ["command(*)", "write_file(*)", "execute_url(*)", "mcp(*)",
+                          "read_url(*)", "download_url(*)"])
         self.assertNotIn("allow", settings["permissions"])
 
     def test_user_message_is_one_json_line(self):
@@ -445,10 +501,12 @@ class Console(unittest.TestCase):
         self.assertFalse(cc.looks_logged_out("gemini", "quota exceeded"))
 
     def test_child_env_strips_google_billing(self):
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k", "AGY_ADC_AUTH": "true"}):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k", "AGY_ADC_AUTH": "true",
+                                          "AGY_LLM_GATEWAY_URL": "https://gw",
+                                          "GOOGLE_SOMETHING_NEW": "x"}):
             env = cc.child_env()
-        self.assertNotIn("GEMINI_API_KEY", env)
-        self.assertNotIn("AGY_ADC_AUTH", env)
+        for key in ("GEMINI_API_KEY", "AGY_ADC_AUTH", "AGY_LLM_GATEWAY_URL", "GOOGLE_SOMETHING_NEW"):
+            self.assertNotIn(key, env)
 
     def test_alias_where_a_family_name_goes(self):
         self.assertEqual(cc.parse_command("install antigravity")["family"], "gemini")
@@ -482,6 +540,23 @@ class Console(unittest.TestCase):
         for key in ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH",
                     "ANTHROPIC_API_KEY"):
             self.assertIn(key, unset)
+        self.assertEqual(argv[-7:-3], ["sh", "-c", cc._POSIX_UNSET_FAMILIES, "sh"])
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("sed") and shutil.which("env"),
+                         "needs a POSIX sh, sed and env")
+    def test_posix_family_unset_step_runs(self):
+        # Variables a login shell exports (DATA never sees them) are cleared
+        # by prefix inside the command, after the profile has run.
+        argv = cc.posix_terminal_argv(["env"])
+        sh_part = argv[argv.index("sh"):]
+        env = dict(os.environ, AGY_LLM_GATEWAY_URL="https://gw", GOOGLE_NEW_THING="x",
+                   GEMINI_DEFAULT_PROJECT="p", VERTEXAI_PROJECT="v", KEEP_ME="1")
+        out = subprocess.run(sh_part, capture_output=True, text=True, env=env, timeout=30).stdout
+        names = {line.split("=", 1)[0] for line in out.splitlines() if "=" in line}
+        self.assertIn("KEEP_ME", names)
+        for gone in ("AGY_LLM_GATEWAY_URL", "GOOGLE_NEW_THING", "GEMINI_DEFAULT_PROJECT",
+                     "VERTEXAI_PROJECT"):
+            self.assertNotIn(gone, names)
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -705,6 +780,7 @@ class KillPath(unittest.TestCase):
 _FAKE_AGY = textwrap.dedent(r'''
     import json, sys, time
     mode, prompt_out, events = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+    log_file, auth_line = sys.argv[4], sys.argv[5]
     if mode == "auth":
         # Signed out: agy asks for a sign-in, then reads stdin for a pasted
         # code. Whatever arrives there is recorded, so a test can prove the
@@ -723,7 +799,11 @@ _FAKE_AGY = textwrap.dedent(r'''
     if mode == "noisy":
         sys.stderr.write("429 Too Many Requests (retrying)\n" + "log line\n" * 10)
         sys.stderr.flush()
-    # Like agy v1.5.20: the init event goes out before stdin is read.
+    # Like agy v1.5.20: the sign-in is logged, then the init event goes out,
+    # all before stdin is read.
+    if log_file and auth_line:
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(auth_line)
     for ev in events:
         if ev.get("event") == "init":
             print(json.dumps(ev), flush=True)
@@ -750,6 +830,17 @@ _FAKE_AGY = textwrap.dedent(r'''
 
 EV_INIT_NEON = json.loads(json.dumps(EV_INIT))
 EV_INIT_NEON["init"]["model"] = "gemini-4-neon-high"
+EV_INIT_NO_MODEL = json.loads(json.dumps(EV_INIT))
+EV_INIT_NO_MODEL["init"]["model"] = ""
+
+
+def auth_log(method="consumer", project=""):
+    """agy's sign-in log line, as v1.5.20 writes it."""
+    return (f"I1129 22:31:01.806007       1 server_oauth.go:221] applyAuthResult: "
+            f"email=someone@example.com, authMethod={method}, quotaProject={project}\n")
+
+
+AUTH_FREE = auth_log()
 EV_QUOTA = {"event": "result", "result": {"status": "ERROR", "response": "",
                                           "error": "You have exhausted your weekly quota.",
                                           "usage": {}}}
@@ -764,16 +855,18 @@ class Runner(BridgeBase):
         self.argv_seen = []
 
     def _run(self, mode="ok", events=(EV_INIT, EV_ACTIVE, EV_DONE, EV_TOOL, EV_RESULT),
-             claim_limit=False, read_only=False, **limits):
+             claim_limit=False, read_only=False, auth_line=AUTH_FREE, **limits):
         real_popen = bs.subprocess.Popen
         test = self
         test.popen_kw = {}
+        test.log_file = ""
 
         def fake_popen(argv, *a, **kw):
             test.argv_seen.append(list(argv))
             test.popen_kw = dict(kw)
+            test.log_file = argv[argv.index("--log-file") + 1] if "--log-file" in argv else ""
             return real_popen([sys.executable, str(test.fake), mode, str(test.prompt_out),
-                               json.dumps(list(events))], *a, **kw)
+                               json.dumps(list(events)), test.log_file, auth_line], *a, **kw)
 
         events_out, history = [], []
         with contextlib.ExitStack() as stack:
@@ -828,6 +921,49 @@ class Runner(BridgeBase):
         self.assertTrue(json.loads(self.state.read_text(encoding="utf-8"))["signed_in"])
         for key, value in bs._cli_spawn_kwargs().items():   # own session on POSIX
             self.assertEqual(self.popen_kw.get(key), value)
+        # agy logged to a per-turn file, which is gone after the turn (it
+        # holds the account e-mail).
+        self.assertTrue(self.log_file)
+        self.assertFalse(Path(self.log_file).exists())
+
+    def _assert_stopped_before_prompt(self, events, history, *phrases):
+        self.assertLess(self.elapsed, 20)
+        self.assertFalse(self.prompt_out.exists())          # the prompt never went out
+        tokens = "".join(v for k, v in events if k == "token")
+        for phrase in phrases:
+            self.assertIn(phrase, tokens)
+        self.assertNotIn("apple", tokens)
+        self.assertEqual(history, [])
+        self.assertEqual(events[-1], ("done", ""))
+        self.assertFalse(Path(self.log_file).exists())
+
+    def test_paid_sign_in_is_stopped_before_the_prompt(self):
+        for method in ("gemini_api_key", "business_agent_platform_paygo", "enterprise_gateway"):
+            with self.subTest(method=method):
+                bs._agy_record_session(True, "test")
+                events, history = self._run(auth_line=auth_log(method))
+                self._assert_stopped_before_prompt(
+                    events, history, f'signed in with "{method}" instead of the free Google sign-in',
+                    "free Google sign-in only")
+
+    def test_cloud_project_sign_in_is_stopped_before_the_prompt(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(auth_line=auth_log("consumer", "my-billed-project"))
+        self._assert_stopped_before_prompt(
+            events, history, 'attached Google Cloud project "my-billed-project"')
+
+    def test_missing_sign_in_line_fails_closed(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(auth_line="", _AGY_AUTH_WAIT_S=0.3)
+        self._assert_stopped_before_prompt(
+            events, history, "did not report which Google sign-in it is using")
+
+    def test_init_without_a_model_is_stopped_before_the_prompt(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(events=(EV_INIT_NO_MODEL, EV_ACTIVE, EV_RESULT))
+        self._assert_stopped_before_prompt(
+            events, history, "did not say which model it started on",
+            "free Hydrogen model only")
 
     def test_sign_in_prompt_is_stopped_and_the_prompt_never_sent(self):
         bs._agy_record_session(True, "test")

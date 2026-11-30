@@ -384,7 +384,8 @@ def child_env() -> dict:
     """Environment for console children. API keys are stripped so status/login
     reflect the buyer's SUBSCRIPTION sign-in, matching how the chat runs the
     CLIs. Colour is turned off so output is plain text."""
-    env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV}
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in STRIPPED_ENV and not agy_cli.is_billing_var(k)}
     env["NO_COLOR"] = "1"
     env["FORCE_COLOR"] = "0"
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --no-deprecation").strip()
@@ -595,12 +596,22 @@ def windows_terminal_cmdline(argv: list) -> str:
     return f'cmd.exe /s /k "{subprocess.list2cmdline(list(argv))}"'
 
 
+# The terminal's login shell may export variables DATA never saw (a line in
+# ~/.zshrc, say), so the Google billing families (agy_cli.BILLING_ENV_PREFIXES)
+# are also cleared by prefix inside the command, after the profile has run.
+_POSIX_UNSET_FAMILIES = (
+    'for v in $(env | sed -n -E "s/^(('
+    + "|".join(agy_cli.BILLING_ENV_PREFIXES)
+    + ')[A-Za-z0-9_]*)=.*/\\1/p"); do unset "$v"; done; exec "$@"')
+
+
 def posix_terminal_argv(argv: list) -> list:
-    """argv prefixed with `env -u KEY ...` for every key in STRIPPED_ENV."""
+    """argv run through `env -u KEY ...` for every key in STRIPPED_ENV, then a
+    small sh step that unsets the Google billing families by prefix."""
     unset = []
     for key in STRIPPED_ENV:
         unset += ["-u", key]
-    return ["env", *unset, *argv]
+    return ["env", *unset, "sh", "-c", _POSIX_UNSET_FAMILIES, "sh", *argv]
 
 
 def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:

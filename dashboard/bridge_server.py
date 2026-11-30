@@ -9746,11 +9746,48 @@ _AGY_HARD_CAP_S = 5400.0        # the whole turn
 _AGY_WATCH_TICK_S = 0.5
 
 
-def _agy_stop_note(reason: str, model_refused: str = "") -> str:
+_AGY_AUTH_WAIT_S = 3.0          # how long init may wait for the sign-in log line
+
+
+def _agy_turn_log_path() -> Path:
+    """A fresh per-turn file for agy's log (it names the sign-in in use)."""
+    p = Path(tempfile.gettempdir()) / (
+        f"data-agy-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.log")
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    return p
+
+
+def _agy_sign_in_problem(log_path: Path, wait_s: float | None = None) -> str:
+    """'' when agy's log for this turn shows the free consumer Google sign-in
+    with no Cloud project, else a one-line reason. Called at the init event,
+    before the prompt is released. agy writes the line before init (checked
+    live on v1.5.20), so the short wait only covers a slow disk. Fails CLOSED:
+    no line means DATA cannot prove the run is free."""
+    deadline = time.monotonic() + (_AGY_AUTH_WAIT_S if wait_s is None else wait_s)
+    while True:
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        verdict = _agy.auth_problem(text)
+        if verdict is not None:
+            return verdict
+        if time.monotonic() >= deadline:
+            return "Antigravity did not report which Google sign-in it is using"
+        time.sleep(0.1)
+
+
+def _agy_stop_note(reason: str, refused: str = "") -> str:
     """The chat line for a turn DATA stopped on its own."""
     if reason == "model":
-        return (f"{model_refused}, so DATA stopped it before sending your message. "
+        return (f"{refused}, so DATA stopped it before sending your message. "
                 f"DATA runs Gemini on the free Hydrogen model only, Captain.")
+    if reason == "auth":
+        return (f"{refused}, so DATA stopped it before sending your message. "
+                f"DATA runs Gemini on the free Google sign-in only, Captain.")
     def _n(seconds: float, unit: int, word: str) -> str:
         n = max(1, round(seconds / unit))
         return f"{n} {word}" + ("" if n == 1 else "s")
@@ -9772,8 +9809,10 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     The prompt goes in on stdin as one stream-json message (no Windows 32 KB
     argv limit); replies stream back as step_update text deltas, parsed by
     agy_cli.StreamParser. Free Google sign-in only: billing env vars are
-    stripped, AI-credit overage use is forced off on every run, and a saved
-    API-key setting refuses the turn before anything is spawned.
+    stripped, AI-credit overage use is forced off on every run, a saved
+    API-key or Cloud-project setting refuses the turn before anything is
+    spawned, and the prompt is released only once init names a Hydrogen model
+    AND agy's per-turn log shows the free consumer sign-in.
     """
     global _session_turns
     exe = _provider_executable("gemini")
@@ -9802,7 +9841,8 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     full_input = soul + "\n\n---\n\n" + prompt
 
     model = _agy_turn_model()
-    argv = _agy.build_argv(exe, model, read_only=_turn_read_only())
+    log_path = _agy_turn_log_path()
+    argv = _agy.build_argv(exe, model, read_only=_turn_read_only(), log_file=str(log_path))
     effort_word = model.rsplit("-", 1)[-1]
     send_sse('thinking', f"*Gemini Mode ({_agy.label(model)}, {effort_word} effort): "
                          f"invoking Antigravity, free tier*")
@@ -9894,18 +9934,22 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     parser = _agy.StreamParser()
     terminal_received = False
     stream_error = ""
-    model_refused = ""
+    refused = ""        # why the turn was stopped at init, before the prompt
     try:
         for line in proc.stdout:
             last_output[0] = time.monotonic()
             for kind, val in parser.feed(line):
                 if kind == "init":
-                    model_refused = _agy.model_problem(val)
-                    if model_refused:
+                    # Both gates run before the prompt is released: the model
+                    # must be Hydrogen and the sign-in the free consumer one.
+                    refused = _agy.model_problem(val)
+                    if refused:
                         _stop("model")
                         break
-                    if not val:
-                        log.warning("[AGY] init named no model; relying on --model")
+                    refused = _agy_sign_in_problem(log_path)
+                    if refused:
+                        _stop("auth")
+                        break
                     prompt_ok.set()
                 elif kind == "token":
                     send_sse('token', val)
@@ -9915,7 +9959,7 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
                     _note_tool_use(f"agy:{val}")
                 elif kind == "result":
                     terminal_received = True
-            if terminal_received or model_refused:
+            if terminal_received or refused:
                 break   # one prompt, one result: the turn is complete
     except Exception as e:
         log.warning(f"[AGY] stream read failed: {e}")
@@ -9944,6 +9988,10 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
                   and not stopped) or user_stopped
     _unregister_active_proc(proc)
     stderr_thread.join(timeout=0.5)
+    try:
+        log_path.unlink()   # it holds the account e-mail; agy is done with it
+    except OSError:
+        pass
     stderr_lines = list(stderr_tail)
     stderr = "".join(stderr_lines).strip()
     final_text = parser.final_text()
@@ -9951,11 +9999,12 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     error_text = stream_error
     if status and status != "SUCCESS":
         error_text = parser.error or error_text or f"Antigravity ended the turn ({status})."
-    stop_note = _agy_stop_note(stopped, model_refused) if stopped else ""
+    stop_note = _agy_stop_note(stopped, refused) if stopped else ""
     usage = parser.usage()
-    # Usage is logged under the model agy says it ran (a Hydrogen slug, or the
+    # Usage is logged under the model agy says it ran (a Hydrogen slug, or a
     # refused one), else the requested slug (no report, or a display name).
-    ran_model = parser.model if (_agy.is_hydrogen(parser.model) or model_refused) else model
+    ran_model = (parser.model if parser.model and (_agy.is_hydrogen(parser.model)
+                                                   or stopped == "model") else model)
     log.info(f"[AGY] done exit={proc.returncode} status={status or '-'} final_len={len(final_text)} "
              f"model={ran_model} in={usage['input_tokens']} out={usage['output_tokens']} "
              f"preempted={preempted} auth_required={auth_required} stopped={stopped or '-'} "

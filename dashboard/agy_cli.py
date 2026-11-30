@@ -144,11 +144,41 @@ def model_problem(reported: str) -> str:
     else a one-line reason. The runner checks this before it sends the
     prompt, so a renamed slug that makes agy fall back to its own default
     (Neon or Carbon on a paid plan) never answers a turn. An empty report
-    passes: the --model flag still applies and the runner logs the gap."""
+    fails too: with --model set, init always names the model (v1.5.20)."""
     m = (reported or "").strip()
-    if not m or is_hydrogen(m.lower()) or _HYDROGEN_NAME_RE.match(m):
+    if not m:
+        return "Antigravity did not say which model it started on"
+    if is_hydrogen(m.lower()) or _HYDROGEN_NAME_RE.match(m):
         return ""
     return f"Antigravity started on {m[:80]} instead of Gemini Hydrogen"
+
+
+# agy logs the sign-in it is using near the start of every run, before its
+# init event (checked live on v1.5.20, 2026-11-29):
+#   server_oauth.go:221] applyAuthResult: email=..., authMethod=consumer, quotaProject=
+# "consumer" is the free personal Google sign-in. The binary also knows API
+# key, Cloud pay-as-you-go, enterprise gateway and licensed-business modes,
+# and a quota project means a Google Cloud project is attached; all of those
+# can bill. DATA passes --log-file per turn and reads this line at init.
+_AUTH_RESULT_RE = re.compile(
+    r"applyAuthResult:[^\n]*?\bauthMethod=([^,\s]*)[ \t]*,[ \t]*quotaProject=([^,\s]*)")
+FREE_AUTH_METHODS = ("consumer",)
+
+
+def auth_problem(log_text: str):
+    """Check the sign-in agy logged for this run. None when no sign-in line
+    has been logged yet (the caller waits, then refuses), '' when every
+    sign-in line is the free consumer sign-in with no Cloud quota project,
+    else a one-line reason."""
+    hits = _AUTH_RESULT_RE.findall(log_text or "")
+    if not hits:
+        return None
+    for method, project in hits:
+        if method.strip().lower() not in FREE_AUTH_METHODS:
+            return f'Antigravity signed in with "{method[:40]}" instead of the free Google sign-in'
+        if project.strip():
+            return f'Antigravity attached Google Cloud project "{project[:60]}" to this run'
+    return ""
 
 
 def label(slug: str) -> str:
@@ -198,14 +228,28 @@ def list_models(exe: str, env: dict | None = None, timeout: float = 25.0):
 # ── Money guards ───────────────────────────────────────────────────────────
 # Environment variables that move agy off the free Google sign-in and onto a
 # billed path: a Gemini API key (pay per token), Application Default
-# Credentials on a Google Cloud project, or a custom Gemini-compatible
-# endpoint. Stripped from every agy child process.
+# Credentials on a Google Cloud project, Vertex or enterprise mode, a paid
+# LLM gateway, or a custom Gemini-compatible endpoint. Stripped from every
+# agy child process. The names come from the docs and from the v1.5.20
+# binary; the prefixes below also cover whole families, so a variable a
+# later release adds is stripped too.
 BILLING_ENV = (
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY",
     "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION",
     "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_VERTEX_BASE_URL", "GOOGLE_END_USER_CREDENTIAL",
+    "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "AGY_BUSINESS_PAYGO_TIER",
+    "CLOUDSDK_CORE_PROJECT", "GEMINI_DEFAULT_PROJECT",
 )
+BILLING_ENV_PREFIXES = ("AGY_", "GEMINI_", "GOOGLE_", "CLOUDSDK_", "GCLOUD_", "VERTEX")
+
+
+def is_billing_var(name: str) -> bool:
+    """True for an environment variable that could point agy at a billed
+    path. Case-insensitive, because Windows environment names are."""
+    n = (name or "").upper()
+    return n in BILLING_ENV or n.startswith(BILLING_ENV_PREFIXES)
 # Per-run settings override (agy --settings, "never saved"). useG1Credits is
 # the CLI's "Use AI Credits" switch: false means a run that exhausts the plan
 # quota stops instead of spending purchased credits.
@@ -218,7 +262,13 @@ BILLING_ENV = (
 # action in every mode" (antigravity.google/docs/settings, permissions).
 # agy silently ignores a rule it cannot parse, so the live check in
 # tests/test_agy_cli.py documents the syntax that was proven to work.
-READ_ONLY_DENY = ("command(*)", "write_file(*)", "execute_url(*)", "mcp(*)")
+# read_url and download_url are denied too: DATA's read-only tier keeps web
+# fetches off for every brain, since a fetched URL can carry file contents
+# out or reach a local service. Headless v1.5.20 offers no URL-reading tool
+# (only search_web, checked live 2026-11-29), so these two guard a later
+# release; their syntax is the documented form but not yet proven live.
+READ_ONLY_DENY = ("command(*)", "write_file(*)", "execute_url(*)", "mcp(*)",
+                  "read_url(*)", "download_url(*)")
 
 
 def run_settings(read_only: bool = False) -> str:
@@ -235,8 +285,8 @@ RUN_SETTINGS = run_settings()
 def child_env(base: dict | None = None) -> dict:
     """Environment for agy turns, listings and console commands."""
     src = os.environ if base is None else base
-    drop = set(BILLING_ENV) | {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY"}
-    env = {k: v for k, v in src.items() if k not in drop}
+    other = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY"}
+    env = {k: v for k, v in src.items() if not is_billing_var(k) and k.upper() not in other}
     env["NO_COLOR"] = "1"
     return env
 
@@ -249,6 +299,14 @@ _FREE_PROVIDERS = ("google", "antigravity", "default")
 # Raw-text fallbacks for a settings file that will not parse even as JSONC.
 _RAW_PROVIDER_RE = re.compile(r'"modelProvider"\s*:\s*"([^"]*)"', re.I)
 _RAW_API_KEY_RE = re.compile(r'"[\w\-]*api[_\-]?key"\s*:\s*"\s*[^"\s]', re.I)
+# Settings keys that attach a Google Cloud project. The "Use a Google Cloud
+# project" sign-in saves "gcp": {"project", "location"}, which bills that
+# project per token while init still names Hydrogen, so the model check
+# cannot catch it. Matched at any depth, ignoring case, "-" and "_".
+_CLOUD_KEYS = ("gcp", "gcpproject", "gcpprojects", "gcplocation", "adcauthmode",
+               "wifprovider", "quotaproject")
+_RAW_CLOUD_RE = re.compile(r'"(gcp[\w\-]*|adc[_\-]?auth[_\-]?mode|wif[_\-]?provider|'
+                           r'quota[_\-]?project)"\s*:', re.I)
 
 
 def _strip_jsonc(text: str) -> str:
@@ -338,6 +396,9 @@ def settings_problem(path: Path | None = None) -> str:
             return problem
         if _RAW_API_KEY_RE.search(raw):
             return f"Antigravity has an API key saved in {path}. Remove it, then try again."
+        m = _RAW_CLOUD_RE.search(raw)
+        if m:
+            return _cloud_problem(m.group(1), path)
         return unreadable
     if isinstance(data, dict):
         problem = _provider_problem(str(data.get("modelProvider") or ""), path)
@@ -345,6 +406,36 @@ def settings_problem(path: Path | None = None) -> str:
             return problem
     if _has_api_key(data):
         return f"Antigravity has an API key saved in {path}. Remove it, then try again."
+    key = _cloud_key(data)
+    if key:
+        return _cloud_problem(key, path)
+    return ""
+
+
+def _cloud_problem(key: str, path: Path) -> str:
+    return (f'Antigravity is set to bill a Google Cloud project ("{key[:40]}" in {path}). '
+            f'Remove that setting and sign in with a personal Google account, then try again.')
+
+
+def _cloud_key(obj, depth: int = 0) -> str:
+    """The first Cloud-project key (see _CLOUD_KEYS) with a non-empty value."""
+    if depth > 5:
+        return ""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            norm = str(k).lower().replace("-", "").replace("_", "")
+            if norm in _CLOUD_KEYS and v not in (None, False) and (
+                    v.strip() if isinstance(v, str) else v not in ({}, [])):
+                return str(k)
+            if isinstance(v, (dict, list)):
+                found = _cloud_key(v, depth + 1)
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            found = _cloud_key(v, depth + 1)
+            if found:
+                return found
     return ""
 
 
@@ -365,18 +456,22 @@ def _has_api_key(obj, depth: int = 0) -> bool:
 
 # ── Headless turn ──────────────────────────────────────────────────────────
 
-def build_argv(exe: str, model: str, read_only: bool = False) -> list:
+def build_argv(exe: str, model: str, read_only: bool = False, log_file: str = "") -> list:
     """argv for one headless turn. The prompt goes in on stdin as one
     stream-json message (no Windows 32 KB command-line limit, nothing in the
     process list). Read-only turns leave out --dangerously-skip-permissions
-    AND carry deny rules for commands, file writes, page actions and MCP
-    tools (see READ_ONLY_DENY: without them headless agy still edits files)."""
+    AND carry deny rules for commands, file writes, web access and MCP
+    tools (see READ_ONLY_DENY: without them headless agy still edits files).
+    log_file sends agy's log to a per-turn file the runner reads for the
+    sign-in mode (see auth_problem)."""
     argv = [exe,
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--model", model or DEFAULT_MODEL,
             "--settings", run_settings(read_only),
             "--disable-slash-commands"]
+    if log_file:
+        argv += ["--log-file", log_file]
     if not read_only:
         argv.append("--dangerously-skip-permissions")
     return argv
