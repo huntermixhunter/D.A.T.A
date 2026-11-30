@@ -150,7 +150,7 @@ class CandidatesTest(_Base):
 
     def test_unrated_families_excluded(self):
         c = self.cands()
-        for pid in ("gemini", "grok", "claude-cli-fable"):
+        for pid in ("grok", "claude-cli-fable"):
             if pid in c:
                 self.assertFalse(c[pid]["eligible"], pid)
 
@@ -185,10 +185,12 @@ class CandidatesTest(_Base):
         self.snap = _snapshot(claude_pct=70)
         self.assertEqual(self.cands()["claude-cli"]["headroom_pct"], 30)
 
-    def test_only_subscription_or_local_spend(self):
+    def test_only_subscription_free_or_local_spend(self):
         for row in bs._auto_candidates():
             if row["eligible"]:
-                self.assertIn(row["spend_class"], ("subscription", "local"))
+                self.assertIn(row["spend_class"], ("subscription", "free", "local"))
+            # Free models are backups only, never part of the normal pick.
+            self.assertEqual(row["reserve"], row["spend_class"] == "free", row["pid"])
 
 
 # ── A5: settings ────────────────────────────────────────────────────────────
@@ -792,3 +794,182 @@ class RetryTest(_Base):
         text = "".join(d for t, d in out if t == "token")
         self.assertIn("Answer text.", text)
         self.assertNotIn("auto_unsure", text)
+
+
+# ── Free backups and the Auto handoff chain (router 1.3.0) ──────────────────
+import time as _time  # noqa: E402
+
+_REAL_RUN_TURN = bs._failover.run_turn
+_CLAUDE_LIMIT = "You've hit your session limit · resets 6:10am (America/Los_Angeles)"
+
+
+class FreeBackupTest(_Base):
+    """Claude and ChatGPT out of usage: Auto falls back to Gemini's free tier,
+    then to the local model, by the same rules as the first pick."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = set()            # families at their limit
+        self.agy = {}               # recorded Antigravity sign-in state
+        bs._auto_avail_cache.clear()
+        bs._agy_auto_probe["ts"] = 0.0
+        self.probe = mock.MagicMock(return_value=None)
+        self.more = [
+            mock.patch.object(bs._failover, "limited_until",
+                              side_effect=lambda fam, *a: 9e9 if fam in self.out else None),
+            mock.patch.object(bs._failover, "mark_limited",
+                              side_effect=lambda fam, *a, **k: self.out.add(fam)),
+            mock.patch.object(bs._failover, "_save", return_value=None),
+            mock.patch.object(bs._failover, "refresh_async", return_value=None),
+            mock.patch.object(bs._agy, "settings_problem", return_value=""),
+            mock.patch.object(bs, "_agy_session_state", side_effect=lambda: dict(self.agy)),
+            mock.patch.object(bs, "_agy_probe_and_record", self.probe),
+        ]
+        for p in self.more:
+            p.start()
+
+    def tearDown(self):
+        for p in self.more:
+            p.stop()
+        bs._auto_avail_cache.clear()
+        bs._agy_auto_probe["ts"] = 0.0
+        super().tearDown()
+
+    # candidates
+    def test_gemini_is_an_eligible_free_backup(self):
+        g = self.cands()["gemini"]
+        self.assertTrue(g["eligible"], g["why_not"])
+        self.assertTrue(g["reserve"] and g["acts"])
+        self.assertEqual((g["spend_class"], g["tier"], g["backup_rank"]), ("free", "mid", 0))
+        c = self.cands()
+        self.assertLess(c["ollama"]["backup_rank"], c["ollama-small"]["backup_rank"])
+
+    def test_signed_out_or_billed_gemini_is_never_offered(self):
+        self.agy = {"signed_in": False, "checked": _time.time()}
+        self.assertIn("signed out", self.cands()["gemini"]["why_not"])
+        self.probe.assert_not_called()                 # fresh record: no re-check yet
+        # A stale record is re-checked in the background; this turn still skips it.
+        self.agy = {"signed_in": False, "checked": _time.time() - bs._AGY_SIGNOUT_HOLD - 1}
+        with mock.patch.object(bs.threading, "Thread") as th:
+            self.assertIn("signed out", self.cands()["gemini"]["why_not"])
+            th.assert_called_once()
+            self.cands()
+            th.assert_called_once()                    # throttled
+        self.agy = {"signed_in": True, "checked": _time.time()}
+        self.assertTrue(self.cands()["gemini"]["eligible"])
+        with mock.patch.object(bs._agy, "settings_problem", return_value="api key saved"):
+            self.assertIn("bill", self.cands()["gemini"]["why_not"])
+
+    def test_limited_flag_set_on_candidates(self):
+        self.out = {"claude"}
+        c = self.cands()
+        self.assertTrue(c["claude-cli"]["limited"])
+        self.assertFalse(c["codex"]["limited"])
+
+    # first pick
+    def test_subscriptions_preferred_while_they_have_room(self):
+        answered, routes = self.turn("explain how tides work")
+        self.assertFalse(answered.startswith(("gemini", "ollama")), answered)
+
+    def test_change_request_goes_to_gemini_with_every_tool(self):
+        self.out = {"claude", "codex"}
+        answered, routes = self.turn("delete my old invoices")
+        self.assertEqual(answered, "gemini")
+        self.assertEqual((routes[0]["reason"], routes[0]["tier"]), ("limit.free", "mid"))
+        self.assertFalse(self.seen[0]["read_only"])
+
+    def test_question_goes_to_gemini_read_only(self):
+        self.out = {"claude", "codex"}
+        answered, routes = self.turn("explain how tides work")
+        self.assertEqual(answered, "gemini")
+        self.assertTrue(self.seen[0]["read_only"])
+
+    def test_then_the_local_model_read_only_with_no_retry(self):
+        self.out = {"claude", "codex", "gemini"}
+        self.replies = ["<<auto_unsure>>{}<</auto_unsure>>"]
+        answered, routes = self.turn("explain how tides work")
+        self.assertEqual(answered, "ollama")
+        self.assertEqual(routes[0]["reason"], "limit.local")
+        self.assertTrue(self.seen[0]["read_only"])
+        self.assertEqual(len(self.seen), 1)          # nothing stronger to retry on
+
+    def test_local_model_never_takes_a_change(self):
+        self.out = {"claude", "codex", "gemini"}
+        answered, routes = self.turn("delete my old invoices")
+        self.assertEqual(routes[0]["reason"], "fallback_default")
+        self.assertEqual(answered, "claude-cli")
+
+    def test_setting_off_keeps_the_old_behaviour(self):
+        bs._save_router_settings({**ar.normalize_settings(None), "mode": "auto", "free_fallback": False})
+        self.out = {"claude", "codex"}
+        answered, routes = self.turn("explain how tides work")
+        self.assertEqual(routes[0]["reason"], "fallback_default")
+
+    # mid-turn chain, through the real provider_failover.run_turn
+    def chain_turn(self, message, scripts, pid="auto"):
+        """scripts: pid prefix -> text that runner emits through the real
+        limit hook. Anything not listed answers via recording_runner."""
+        events = []
+
+        def runner_for(p):
+            def run(msg, project_path, sse):
+                for prefix, text in scripts.items():
+                    if p.startswith(prefix):
+                        self.seen.append({"provider": bs._current_provider_id(),
+                                          "read_only": bs._turn_read_only()})
+                        if not bs._failover.claim_limit_text(text):
+                            sse("token", text)
+                        sse("done", "")
+                        return
+                self.recording_runner(msg, project_path, sse)
+            return run
+
+        with mock.patch.object(bs._failover, "run_turn", side_effect=_REAL_RUN_TURN), \
+                mock.patch.object(bs, "_provider_runner", side_effect=runner_for):
+            answered = bs._run_turn_with_failover(pid, message, "",
+                                                  lambda t, d: events.append((t, d)))
+        routes = [json.loads(d) for t, d in events if t == "route"]
+        text = "".join(d for t, d in events if t == "token")
+        return answered, routes, text, events
+
+    def test_claude_runs_out_mid_turn_and_gemini_finishes_with_tools(self):
+        self.out = {"codex"}
+        answered, routes, text, events = self.chain_turn("delete my old invoices",
+                                                         {"claude": _CLAUDE_LIMIT})
+        self.assertEqual(answered, "gemini")
+        self.assertEqual([s["provider"] for s in self.seen], ["claude-cli", "gemini"])
+        self.assertFalse(self.seen[1]["read_only"])
+        self.assertEqual([r["provider"] for r in routes], ["claude-cli", "gemini"])
+        self.assertEqual(routes[1]["reason"], "limit.free")
+        self.assertIn("Gemini is picking up", text)
+        self.assertNotIn(_CLAUDE_LIMIT, text)
+        self.assertEqual([t for t, _ in events].count("done"), 1)
+        self.assertIn("claude", self.out)
+        self.assertEqual(self.rows()[-1]["chosen_provider"], "gemini")
+
+    def test_same_level_partner_before_any_backup(self):
+        answered, routes, text, _ = self.chain_turn("delete my old invoices", {"claude": _CLAUDE_LIMIT})
+        self.assertEqual(answered, "codex")
+        self.assertFalse(self.seen[1]["read_only"])
+
+    def test_gemini_quota_mid_turn_hands_a_question_to_the_local_model(self):
+        self.out = {"claude", "codex"}
+        answered, routes, text, _ = self.chain_turn(
+            "explain how tides work", {"gemini": "Error: RESOURCE_EXHAUSTED: quota exceeded"})
+        self.assertEqual(answered, "ollama")
+        self.assertTrue(self.seen[1]["read_only"])
+        self.assertEqual(routes[-1]["reason"], "limit.local")
+        self.assertIn("Ollama is picking up", text)
+
+    def test_nothing_left_explains_instead_of_guessing(self):
+        self.out = {"codex", "gemini"}
+        answered, routes, text, _ = self.chain_turn("delete my old invoices", {"claude": _CLAUDE_LIMIT})
+        self.assertEqual(answered, "claude-cli")
+        self.assertIn("Failover skipped: no other model can take this turn right now", text)
+
+    def test_manual_turns_keep_the_settings_backup(self):
+        self.out = {"codex"}
+        answered, routes, text, _ = self.chain_turn("fix it", {"claude": _CLAUDE_LIMIT}, pid="claude-cli")
+        self.assertEqual(answered, "claude-cli")
+        self.assertIn("Failover skipped: Codex is also at its limit", text)
+        self.assertEqual(routes, [])

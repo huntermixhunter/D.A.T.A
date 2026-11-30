@@ -460,6 +460,135 @@ class Backup(_Fresh):
         self.assertIsNone(pf.match_limit(GEMINI_QUOTA, "ollama"))
 
 
+# ── Auto chain: Claude, ChatGPT, Gemini, local model ────────────────────────
+
+CODEX_LIMIT = "You've hit your usage limit. Upgrade to Pro, or try again in 2 hours."
+AGY_QUOTA = "Error: RESOURCE_EXHAUSTED: quota exceeded for this model"
+
+
+class ChainHarness:
+    """Fake runners for every family. `script[pid]` is the list of steps that
+    provider performs: ("text", s) streams s unless it is a limit message
+    (exactly what the real runners do), ("step", s) reports a tool call as a
+    thinking line, and ("quota", s) is a turn that produced no reply."""
+
+    def __init__(self, script, chain):
+        self.events, self.history, self.calls, self.asked = [], [], [], []
+        self.pinned = None
+        self.script = script
+        self.chain = list(chain)
+
+    def runner(self, pid):
+        def run(message, project, sse):
+            self.calls.append((pid, self.pinned, message))
+            out = []
+            for kind, payload in self.script.get(pid, [("text", f"{pid} finished it.")]):
+                if kind == "step":
+                    sse("thinking", payload)
+                    sse("thinking", "  → preview")
+                elif kind == "text":
+                    if not pf.claim_limit_text(payload):
+                        sse("token", payload)
+                        out.append(payload)
+                elif kind == "quota":
+                    if not pf.claim_limit_text(payload):
+                        sse("token", payload)
+            if out and not pf.handing_off():
+                self.history += [{"role": "user", "content": message},
+                                 {"role": "assistant", "content": "".join(out)}]
+            sse("meta", "{}")
+            sse("done", "")
+        return run
+
+    def next_for(self, pid, tried):
+        self.asked.append((pid, set(tried)))
+        return self.chain.pop(0) if self.chain else None
+
+    def run(self, pid="claude-cli", use_chain=True):
+        def set_provider(p):
+            prev, self.pinned = self.pinned, p
+            return prev
+        return pf.run_turn(pid, "Fix the bug", "", lambda e, t: self.events.append((e, t)),
+                           runner_for=self.runner, set_provider=set_provider,
+                           provider_available=lambda p: True, history=self.history,
+                           save_history=lambda: None,
+                           next_for=self.next_for if use_chain else None)
+
+    def text(self):
+        return "".join(t for e, t in self.events if e == "token")
+
+
+class Chain(_Fresh):
+    def test_walks_every_backup_with_context(self):
+        _codex_ready()
+        h = ChainHarness({
+            "claude-cli": [("text", "Reading the file first."), ("step", "Read app.py"), ("text", LIMIT)],
+            "codex": [("step", "Edit app.py"), ("text", CODEX_LIMIT)],
+            "gemini": [("quota", AGY_QUOTA)],
+            "ollama": [("text", "Here is what the fix needs.")],
+        }, chain=["codex", "gemini", "ollama"])
+        self.assertEqual(h.run(), "ollama")
+        self.assertEqual([c[0] for c in h.calls], ["claude-cli", "codex", "gemini", "ollama"])
+        # Each pick knows which families already ran out.
+        self.assertEqual(h.asked, [("claude-cli", {"claude"}), ("codex", {"claude", "codex"}),
+                                   ("gemini", {"claude", "codex", "gemini"})])
+        final_prompt = h.calls[-1][2]
+        self.assertIn("Read app.py", final_prompt)
+        self.assertIn("Edit app.py", final_prompt)
+        self.assertTrue(final_prompt.endswith("Fix the bug"))
+        text = h.text()
+        for line in ("Codex is picking up", "Gemini is picking up", "Ollama is picking up"):
+            self.assertIn(line, text)
+        for raw in (LIMIT, CODEX_LIMIT, AGY_QUOTA):
+            self.assertNotIn(raw, text)
+        self.assertEqual([e for e, _ in h.events].count("done"), 1)
+        self.assertEqual(h.history[0], {"role": "user", "content": "Fix the bug"})
+        self.assertTrue(h.history[1]["content"].startswith("Reading the file first."))
+        self.assertTrue(h.history[1]["content"].endswith("Here is what the fix needs."))
+        for fam in ("claude", "codex", "gemini"):
+            self.assertTrue(pf.limited_until(fam))
+        self.assertIsNone(h.pinned)
+
+    def test_stops_cleanly_when_nothing_can_take_over(self):
+        h = ChainHarness({"claude-cli": [("text", LIMIT)]}, chain=[])
+        self.assertEqual(h.run(), "claude-cli")
+        self.assertIn(LIMIT, h.text())
+        self.assertIn("Failover skipped: no other model can take this turn right now", h.text())
+        self.assertEqual([e for e, _ in h.events][-2:], ["meta", "done"])
+
+    def test_is_capped(self):
+        _codex_ready()
+        h = ChainHarness({"claude-cli": [("text", LIMIT)], "codex": [("text", CODEX_LIMIT)]},
+                         chain=["codex", "gemini"])
+        with mock.patch.object(pf, "MAX_HANDOFFS", 1):
+            self.assertEqual(h.run(), "codex")
+        self.assertEqual([c[0] for c in h.calls], ["claude-cli", "codex"])
+        self.assertIn("already a failover turn", h.text())
+
+    def test_never_returns_to_a_family_that_ran_out(self):
+        h = ChainHarness({"claude-cli": [("text", LIMIT)]}, chain=["claude-cli-sonnet"])
+        self.assertEqual(h.run(), "claude-cli")
+        self.assertEqual(len(h.calls), 1)
+        self.assertIn("Claude is also at its limit", h.text())
+
+    def test_known_limit_routes_through_the_chain(self):
+        pf.mark_limited("claude", "session", time.time() + 3600)
+        h = ChainHarness({}, chain=["gemini"])
+        self.assertEqual(h.run(), "gemini")
+        self.assertEqual(h.calls[0][:2], ("gemini", "gemini"))
+        self.assertIn("so Gemini is answering", h.text())
+
+    def test_manual_turns_ignore_the_chain(self):
+        h = ChainHarness({"claude-cli": [("text", LIMIT)]}, chain=["ollama"])
+        h.run(use_chain=False)
+        self.assertEqual(h.asked, [])
+
+    def test_local_models_are_never_limited(self):
+        h = ChainHarness({"ollama": [("text", "quota exceeded is a phrase I know")]}, chain=[])
+        self.assertEqual(h.run("ollama"), "ollama")
+        self.assertEqual(pf.snapshot()["limited"], {})
+
+
 # ── bridge + UI wiring (static checks; the bridge is not started) ───────────
 
 class Wiring(unittest.TestCase):
@@ -480,6 +609,12 @@ class Wiring(unittest.TestCase):
                      "_failover.handing_off()", "_failover.claim_limit_text(",
                      "_failover.claim_limit_text(stderr)", "not gemini_handed_off",
                      "default_provider=ACTIVE_PROVIDER", "_failover.set_backup(backup)"):
+            self.assertIn(hook, self.bridge)
+
+    def test_auto_turns_pass_the_auto_chain(self):
+        for hook in ("next_for=_auto_handoff_target if auto else None",
+                     "runner_for=_auto_takeover_runner if auto else _provider_runner",
+                     'not route.get("_no_retry")', "_auto_router.reselect("):
             self.assertIn(hook, self.bridge)
 
     def test_routes_and_static_css(self):

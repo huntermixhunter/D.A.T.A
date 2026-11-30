@@ -8593,9 +8593,11 @@ def _router_log(limit: int = 50) -> list:
 
 
 # ── Auto candidates (Task A3) ───────────────────────────────────────────────
-# Spend class per family. Auto only ever uses subscription or local models;
-# anything metered or unknown is never a candidate.
-SPEND_CLASS = {"claude": "subscription", "codex": "subscription", "ollama": "local"}
+# Spend class per family. Auto only ever uses subscription, free, or local
+# models; anything metered or unknown is never a candidate. "free" models are
+# backups: Auto uses them only when no subscription model can answer.
+SPEND_CLASS = {"claude": "subscription", "codex": "subscription", "gemini": "free",
+               "ollama": "local"}
 # Pinned versions and legacy duplicates stay out of Auto: it uses the latest
 # alias of each tier, so a pinned model is only used when picked by hand.
 _AUTO_EXCLUDED = {
@@ -8603,7 +8605,48 @@ _AUTO_EXCLUDED = {
     "claude-cli-opus-48": "pinned version (Auto uses the latest Opus)",
     "codex-mini": "older duplicate of the fast ChatGPT model",
 }
-_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "ollama": "Local model"}
+_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "ollama": "Local model"}
+# Free backups that are full agents (they can edit files and run commands), so
+# they get every tool when the work needs the strongest model. Local models
+# always run read-only.
+_AUTO_BACKUP_ACTS = {"gemini"}
+# Backup order inside the router's backup pass (lower first). Free cloud tiers
+# always come before local models; among local models, the stronger first.
+_AUTO_BACKUP_RANK = {"gemini": 0, "ollama": 1, "ollama-small": 2}
+# Auto never hands a turn to a Gemini that will only reply "please sign in".
+# A signed-out record older than this is re-checked in the background with
+# the free model listing, so a sign-in from the terminal is picked up.
+_AGY_SIGNOUT_HOLD = 30 * 60
+_agy_auto_probe = {"ts": 0.0}
+_auto_avail_cache: dict = {}          # pid -> (ts, installed)
+
+
+def _agy_signed_out_for_auto() -> bool:
+    """True when the last proven Antigravity state is signed out (see
+    _AGY_SESSION_FILE). Never blocks: a stale record starts a background
+    re-check and this turn skips Gemini."""
+    st = _agy_session_state()
+    if st.get("signed_in") is not False:
+        return False
+    now = time.time()
+    if (now - float(st.get("checked") or 0) > _AGY_SIGNOUT_HOLD
+            and now - _agy_auto_probe["ts"] > _AGY_SIGNOUT_HOLD):
+        _agy_auto_probe["ts"] = now
+        threading.Thread(target=lambda: _agy_probe_and_record("auto"), daemon=True,
+                         name="agy-auto-probe").start()
+    return True
+
+
+def _auto_installed(pid: str) -> bool:
+    """_provider_available, cached for 60 s: a missing CLI can cost a `where`
+    lookup, and Auto asks on every turn."""
+    now = time.time()
+    hit = _auto_avail_cache.get(pid)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    ok = _provider_available(pid)
+    _auto_avail_cache[pid] = (now, ok)
+    return ok
 
 
 def _codex_auth_mode() -> str:
@@ -8670,10 +8713,14 @@ def _auto_candidates(snap: dict | None = None) -> list:
     for pid, cfg in PROVIDERS.items():
         tier = _auto_router.provider_tier(pid)
         fam = _auto_router.provider_family(pid)
+        spend = SPEND_CLASS.get(fam, "unknown")
         c = {"pid": pid, "label": cfg.get("label", pid), "family": fam, "tier": tier,
              "eligible": False, "why_not": "", "vision": pid in _MULTIMODAL_PROVIDERS,
-             "local": fam == "ollama", "read_only_ok": fam in ("claude", "ollama"),
-             "headroom_pct": None, "cost_rank": 0, "spend_class": SPEND_CLASS.get(fam, "unknown")}
+             "local": fam == "ollama", "read_only_ok": fam in ("claude", "gemini", "ollama"),
+             "headroom_pct": None, "cost_rank": 0, "spend_class": spend,
+             "reserve": spend == "free", "acts": pid in _AUTO_BACKUP_ACTS,
+             "backup_rank": _AUTO_BACKUP_RANK.get(pid, 3 if fam == "ollama" else 9),
+             "limited": False}
         why = None
         if tier is None:
             why = "not rated for Auto"
@@ -8681,10 +8728,14 @@ def _auto_candidates(snap: dict | None = None) -> list:
             why = _AUTO_EXCLUDED[pid]
         elif fam not in SPEND_CLASS:
             why = "not in the Auto pool"
-        elif not _provider_available(pid):
+        elif not _auto_installed(pid):
             why = "not installed"
         elif fam == "codex" and _codex_auth_mode() != "chatgpt":
             why = "ChatGPT is not signed in with a subscription"
+        elif fam == "gemini" and _agy.settings_problem():
+            why = "Antigravity is set to bill an API key, so Auto will not use it"
+        elif fam == "gemini" and _agy_signed_out_for_auto():
+            why = "Gemini is signed out (type `gemini login` in a chat)"
         elif fam == "ollama" and "cloud" in str(cfg.get("model", "")).lower():
             why = "cloud model"
         elif fam == "ollama" and cfg.get("model") not in (_ollama_installed_models() or set()):
@@ -8693,12 +8744,14 @@ def _auto_candidates(snap: dict | None = None) -> list:
             try:
                 if _failover.limited_until(fam):
                     why = f"{_FAMILY_LABEL.get(fam, fam)} is at its usage limit"
+                    c["limited"] = True
             except Exception:
                 pass
             m = snap.get(fam) if isinstance(snap.get(fam), dict) else None
             if m is not None:
                 if not why and m.get("blocked_reason"):
                     why = m["blocked_reason"]
+                    c["limited"] = "signed out" not in why
                 pcts = [w.get("pct", 0) for w in m.get("windows") or [] if w.get("live")]
                 if pcts:
                     c["headroom_pct"] = max(0, 100 - max(pcts))
@@ -8965,6 +9018,40 @@ def _route_effort(rec: dict, pid: str, tier: str, d, settings: dict, retry: bool
     return effective_effort(_current_effort(), levels), auto and len(levels) > 1
 
 
+def _auto_tools_for(pid: str, tier: str, min_tier: str, backup: bool) -> tuple:
+    """(read_only, work_tier) for an Auto pick. Below the top tier a turn runs
+    read-only (Task A6). A free backup that is a full agent stands in for the
+    strongest model when the work needs it, so it gets every tool then; a
+    local model is always read-only. work_tier drives the retry rules."""
+    TOP = _auto_router.TOP
+    if backup:
+        if pid in _AUTO_BACKUP_ACTS and min_tier == TOP:
+            return False, TOP
+        return True, tier
+    return tier != TOP, tier
+
+
+def _route_announce(rec: dict, pid: str, tier: str, reason: str, reason_text: str, category: str,
+                    read_only: bool, fallback, effort: str, effort_auto: bool, settings: dict,
+                    limited_family: str = "", sse=None) -> None:
+    """Send the `route` event that drives the Auto badge on this reply."""
+    if sse is None:
+        return
+    label, why = _auto_router.reason_copy(reason, limited_family or "")
+    try:
+        sse("route", json.dumps({
+            "turn_id": rec["turn_id"], "tier": tier,
+            "tier_name": _auto_router.TIER_NAMES.get(tier, tier),
+            "provider": pid, "model_label": PROVIDERS.get(pid, {}).get("label", pid),
+            "family": _auto_router.provider_family(pid), "reason": reason,
+            "reason_label": label, "reason_text": reason_text or why,
+            "category": category, "read_only": read_only, "fallback": fallback,
+            "effort": effort, "effort_auto": effort_auto,
+            "show_model_names": bool(settings.get("show_model_names"))}))
+    except Exception:
+        pass
+
+
 def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str | None = None,
                 escalated: bool = False) -> str:
     """Decide the model for an Auto turn, record it on the routing record,
@@ -9000,7 +9087,8 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
         d = _auto_router.decide(ctx, _auto_candidates())
         pid = d.provider_id if d.provider_id in PROVIDERS else fallback_pid
         tier = d.tier if pid == d.provider_id else (_auto_router.provider_tier(pid) or _auto_router.TOP)
-        read_only = tier != _auto_router.TOP
+        backup = bool(d.backup and pid == d.provider_id)
+        read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, backup)
         if escalated and d.reason_code == "redo":
             d.reason_code = "escalated"
             d.reason_text = _auto_router.reason_copy("escalated")[1]
@@ -9010,25 +9098,16 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
                    triage_used=d.triage_used, triage_result=d.triage, sticky=d.sticky,
                    fallback=d.fallback, cache_warm=d.cache_warm, bias=d.bias, router_version=d.router_version,
                    catalog_version=d.catalog_version, decided_ms=d.decided_ms, read_only=read_only)
-        rec["_auto_tier"] = tier
+        rec["_auto_tier"] = work_tier
+        # A local backup has nothing stronger to hand a retry to.
+        rec["_no_retry"] = backup and _auto_router.provider_family(pid) == "ollama"
         effort, effort_auto = _route_effort(rec, pid, tier, d, settings, min_tier is not None)
         rec.update(effort=effort, effort_auto=effort_auto)
         ms = getattr(_route_ctx, "marker_state", None)
         if isinstance(ms, dict):
             ms["read_only"] = read_only
-        label, why = _auto_router.reason_copy(d.reason_code, d.limited_family or "")
-        try:
-            sse("route", json.dumps({
-                "turn_id": rec["turn_id"], "tier": tier,
-                "tier_name": _auto_router.TIER_NAMES.get(tier, tier),
-                "provider": pid, "model_label": PROVIDERS.get(pid, {}).get("label", pid),
-                "family": _auto_router.provider_family(pid), "reason": d.reason_code,
-                "reason_label": label, "reason_text": d.reason_text or why,
-                "category": d.category, "read_only": read_only, "fallback": d.fallback,
-                "effort": effort, "effort_auto": effort_auto,
-                "show_model_names": bool(settings.get("show_model_names"))}))
-        except Exception:
-            pass
+        _route_announce(rec, pid, tier, d.reason_code, d.reason_text, d.category, read_only,
+                        d.fallback, effort, effort_auto, settings, d.limited_family or "", sse)
         log.info(f"[ROUTER] auto -> {pid} tier={tier} reason={d.reason_code} "
                  f"category={d.category} effort={effort or '(default)'}"
                  f"{' auto' if effort_auto else ''} read_only={read_only} ms={d.decided_ms}")
@@ -9038,6 +9117,71 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
         rec.update(route_mode="auto", auto_chosen=False, route_reason="fallback_default",
                    fallback="fallback_default", read_only=False)
         return fallback_pid
+
+
+# ── Auto handoff chain (router 1.3.0) ───────────────────────────────────────
+# When an Auto turn's model runs out partway through, provider_failover asks
+# _auto_handoff_target for the next one: same level or higher first, then a
+# free backup (Gemini's free tier, then the local model), never a family that
+# already ran out this turn. So a turn can go Claude, ChatGPT, Gemini, local.
+# Manual turns keep the backup chosen in Settings.
+def _auto_handoff_target(from_pid: str, tried: set) -> str | None:
+    """provider_failover's `next_for` for an Auto turn. The routing record is
+    only updated when the takeover actually starts (_auto_takeover_runner),
+    because failover can still refuse a pick."""
+    rec = getattr(_route_ctx, "rec", None)
+    if _auto_router is None or not isinstance(rec, dict) or rec.get("route_mode") != "auto":
+        return None
+    try:
+        ctx = _auto_router.RouteContext(message="", settings=_router_settings(), now=time.time(),
+                                        home_provider=ACTIVE_PROVIDER)
+        d = _auto_router.reselect(rec, _auto_candidates(), ctx, exclude_families=tried)
+    except Exception as e:
+        log.warning(f"[ROUTER] handoff pick failed: {e!r}")
+        return None
+    pid = d.provider_id
+    if not pid or pid not in PROVIDERS:
+        log.info(f"[ROUTER] {from_pid} ran out; no other model can take this turn")
+        return None
+    rec.setdefault("_handoff_plans", {})[pid] = d
+    log.info(f"[ROUTER] {from_pid} ran out; next is {pid} (reason={d.reason_code} backup={d.backup})")
+    return pid
+
+
+def _auto_takeover_runner(pid: str):
+    """Runner for one provider inside an Auto turn. When `pid` is a handoff
+    target, first point the routing record at it: its tools (a local backup
+    runs read-only; a full-agent backup gets every tool for strongest-level
+    work), its effort, and a fresh `route` event so the badge names the model
+    that is actually answering."""
+    real = _provider_runner(pid)
+
+    def run(message, project_path, sse):
+        rec = getattr(_route_ctx, "rec", None)
+        plans = rec.get("_handoff_plans") if isinstance(rec, dict) else None
+        d = plans.pop(pid, None) if plans else None
+        if d is not None:
+            try:
+                settings = _router_settings()
+                tier = d.tier or _auto_router.provider_tier(pid) or _auto_router.TOP
+                read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, bool(d.backup))
+                rec.update(chosen_provider=pid, chosen_tier=tier, read_only=read_only,
+                           route_reason=d.reason_code)
+                rec["_auto_tier"] = work_tier
+                ms = getattr(_route_ctx, "marker_state", None)
+                if isinstance(ms, dict):
+                    ms["read_only"] = read_only
+                effort, effort_auto = _route_effort(rec, pid, tier, d, settings, False)
+                rec.update(effort=effort, effort_auto=effort_auto)
+                _route_announce(rec, pid, tier, d.reason_code, d.reason_text,
+                                rec.get("category") or d.category, read_only, d.fallback,
+                                effort, effort_auto, settings, d.limited_family or "", sse)
+                log.info(f"[ROUTER] takeover -> {pid} tier={tier} read_only={read_only} "
+                         f"effort={effort or '(default)'}")
+            except Exception as e:
+                log.warning(f"[ROUTER] takeover setup for {pid} failed: {e!r}")
+        return real(message, project_path, sse)
+    return run
 
 
 def _log_usage(meta: dict, message: str = "") -> None:
@@ -10583,19 +10727,23 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
         _provider_override.id = provider_id
     answered = provider_id
 
+    # Auto turns pass the Auto chain, so a turn that runs out keeps going on
+    # the next model Auto would pick, down to the free backups.
     def _run(pid, run_sse):
         return _failover.run_turn(
             pid, message, project_path, run_sse,
-            runner_for=_provider_runner,
+            runner_for=_auto_takeover_runner if auto else _provider_runner,
             set_provider=_set_provider,
             provider_available=_provider_available,
             history=conversation_history,
             save_history=lambda: _save_history(conversation_history),
             announce=announce,
-            default_provider=ACTIVE_PROVIDER) or pid
+            default_provider=ACTIVE_PROVIDER,
+            next_for=_auto_handoff_target if auto else None) or pid
     try:
         retry = (auto and route.get("_auto_tier") in (_auto_router.LIGHT, _auto_router.MID)
-                 and bool(_router_settings().get("escalation", True)))
+                 and bool(_router_settings().get("escalation", True))
+                 and not route.get("_no_retry"))
         if not retry:
             answered = _run(provider_id, sse)
             return answered

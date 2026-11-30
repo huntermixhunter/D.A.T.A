@@ -522,6 +522,14 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(pick("explain how tides work", candidates=pool).provider_id, "claude-cli")
         self.assertEqual(pick("write a caption for my photo", candidates=pool).provider_id, "codex-sol")
 
+    def test_read_only_limit_does_not_apply_at_the_top_tier(self):
+        # Top-tier turns run with full tools, so a model that cannot run
+        # read-only still takes a change when Claude is at its limit.
+        pool = [cand("claude-cli", TOP, eligible=False, why_not="usage limit", limited=True),
+                cand("codex", TOP, read_only_ok=False)]
+        d = pick("delete my old invoices", candidates=pool)
+        self.assertEqual((d.provider_id, d.fallback), ("codex", "limit.cross"))
+
     def test_limit_cross_family(self):
         pool = [cand("claude-cli-sonnet", MID, eligible=False, why_not="usage limit until 2:40"),
                 cand("codex-sol", MID), cand("claude-cli", TOP, eligible=False, why_not="usage limit until 2:40")]
@@ -571,13 +579,137 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(d.tier, LIGHT)
 
 
+# Free backups (router 1.3.0): Gemini's free tier, then a local model, only
+# when no subscription model can answer.
+GEM = cand("gemini", MID, family="gemini", reserve=True, acts=True, backup_rank=0)
+LOCAL = cand("ollama", LIGHT, local=True, backup_rank=1)
+LOCAL_SMALL = cand("ollama-small", LIGHT, local=True, backup_rank=2)
+
+
+def all_out(why="Claude is at its usage limit"):
+    return [cand(c["pid"], c["tier"], eligible=False, why_not=why, limited=True) for c in POOL]
+
+
+class TestFreeBackups(unittest.TestCase):
+    def test_never_used_while_a_subscription_can_answer(self):
+        pool = POOL + [GEM, LOCAL]
+        self.assertEqual(pick("hi", candidates=pool).provider_id, "claude-cli-haiku")
+        self.assertEqual(pick("delete my old invoices", candidates=pool).provider_id, "claude-cli")
+        d = pick("write a caption for my photo", candidates=pool)
+        self.assertFalse(d.backup)
+
+    def test_gemini_takes_over_when_every_subscription_is_limited(self):
+        d = pick("delete my old invoices", candidates=all_out() + [GEM, LOCAL])
+        self.assertEqual((d.provider_id, d.reason_code, d.fallback), ("gemini", "limit.free", "limit.free"))
+        self.assertTrue(d.backup)
+        self.assertEqual(d.tier, MID)           # its own rating, shown on the badge
+        self.assertEqual(d.min_tier, TOP)       # the work still needs Strongest
+        self.assertEqual(d.limited_family, "claude")
+        self.assertIn("free backup", ar.badge_text(d))
+        self.assertEqual(d.effort, "xhigh")     # thinks as hard as the work needs
+
+    def test_local_model_when_gemini_is_also_out(self):
+        gem_out = cand("gemini", MID, family="gemini", reserve=True, acts=True, eligible=False,
+                       why_not="Gemini is at its usage limit", limited=True)
+        pool = all_out() + [gem_out, LOCAL_SMALL, LOCAL]
+        d = pick("explain how tides work", candidates=pool)
+        self.assertEqual((d.provider_id, d.reason_code), ("ollama", "limit.local"))
+        self.assertIn({"pid": "gemini", "why_not": "Gemini is at its usage limit"}, d.skipped)
+        self.assertIn("cannot change files", d.reason_text)
+
+    def test_local_model_never_takes_a_change(self):
+        for msg in ("delete my old invoices", "fix the bug in app.js", "deploy the site to vercel"):
+            d = pick(msg, candidates=all_out() + [LOCAL])
+            self.assertEqual(d.reason_code, "fallback_default", msg)
+            self.assertFalse(d.backup, msg)
+
+    def test_local_model_may_answer_a_careful_topic_read_only(self):
+        d = pick("what are the side effects of ibuprofen", candidates=all_out() + [LOCAL])
+        self.assertEqual(d.provider_id, "ollama")
+
+    def test_backup_that_cannot_act_never_takes_a_change(self):
+        lazy = cand("gemini", MID, family="gemini", reserve=True, acts=False, backup_rank=0)
+        d = pick("delete my old invoices", candidates=all_out() + [lazy])
+        self.assertEqual(d.reason_code, "fallback_default")
+
+    def test_switched_off_in_settings(self):
+        d = pick("delete my old invoices", candidates=all_out() + [GEM],
+                 settings={"free_fallback": False})
+        self.assertEqual((d.provider_id, d.reason_code), ("claude-cli", "fallback_default"))
+
+    def test_unticked_backup_is_skipped(self):
+        d = pick("explain how tides work", candidates=all_out() + [GEM, LOCAL],
+                 settings={"allowed": {"gemini": False}})
+        self.assertEqual(d.provider_id, "ollama")
+
+    def test_no_subscription_installed_says_so_honestly(self):
+        pool = [cand(c["pid"], c["tier"], eligible=False, why_not="not installed") for c in POOL]
+        d = pick("explain how tides work", candidates=pool + [GEM])
+        self.assertEqual(d.reason_code, "backup.free")
+        self.assertIsNone(d.limited_family)
+
+    def test_attachments_need_a_backup_that_can_read_them(self):
+        d = pick("what is in this picture", attachments=("image",), candidates=all_out() + [GEM, LOCAL])
+        self.assertEqual(d.reason_code, "fallback_default")
+
+    def test_metered_reserve_is_never_chosen(self):
+        paid = cand("paid-slot", MID, family="paid", reserve=True, acts=True, eligible=False, why_not="metered")
+        d = pick("explain how tides work", candidates=all_out() + [paid])
+        self.assertNotEqual(d.provider_id, "paid-slot")
+
+    def test_settings_validation(self):
+        _, errs = ar.validate_settings({"free_fallback": "yes"})
+        self.assertIn("free_fallback must be true or false", errs)
+        self.assertTrue(ar.normalize_settings(None)["free_fallback"])
+        self.assertFalse(ar.normalize_settings({"free_fallback": False})["free_fallback"])
+
+
+class TestReselect(unittest.TestCase):
+    PRIOR = {"min_tier": TOP, "category": "action", "categories": ["action"],
+             "rule_hits": ["act.destroy"], "route_reason": "lock.action"}
+
+    def ctx(self, **kw):
+        return RouteContext(message="", settings={"triage": False}, now=NOW, home_provider="claude-cli", **kw)
+
+    def test_same_level_other_family_first(self):
+        pool = [cand("claude-cli", TOP, eligible=False, why_not="usage limit", limited=True),
+                cand("codex", TOP), GEM, LOCAL]
+        d = ar.reselect(self.PRIOR, pool, self.ctx(), exclude_families={"claude"})
+        self.assertEqual(d.provider_id, "codex")
+        self.assertEqual(d.reason_code, "lock.action")
+        self.assertFalse(d.backup)
+
+    def test_then_the_free_backup(self):
+        pool = [cand("codex", TOP), GEM, LOCAL]
+        d = ar.reselect(self.PRIOR, pool, self.ctx(), exclude_families={"claude", "codex"})
+        self.assertEqual((d.provider_id, d.reason_code), ("gemini", "limit.free"))
+        self.assertTrue(d.backup)
+        self.assertEqual(d.limited_family, "claude")
+
+    def test_nothing_left_returns_none_not_the_home_model(self):
+        d = ar.reselect(self.PRIOR, [LOCAL], self.ctx(), exclude_families={"claude", "codex", "gemini"})
+        self.assertIsNone(d.provider_id)
+        d = ar.reselect(self.PRIOR, [], self.ctx())
+        self.assertIsNone(d.provider_id)
+
+    def test_a_chat_turn_can_end_on_the_local_model(self):
+        prior = {"min_tier": LIGHT, "category": "chat", "categories": ["chat"], "route_reason": "cat.chat"}
+        d = ar.reselect(prior, [GEM, LOCAL], self.ctx(), exclude_families={"claude", "codex", "gemini"})
+        self.assertEqual(d.provider_id, "ollama")
+
+    def test_bad_prior_plays_it_safe(self):
+        d = ar.reselect({"min_tier": "huge"}, [cand("codex", TOP), cand("codex-luna", LIGHT)], self.ctx())
+        self.assertEqual(d.provider_id, "codex")
+
+
 class TestHelpers(unittest.TestCase):
     def test_provider_tier(self):
         self.assertEqual(ar.provider_tier("claude-cli"), TOP)
         self.assertEqual(ar.provider_tier("claude-cli-sonnet"), MID)
         self.assertEqual(ar.provider_tier("codex-luna"), LIGHT)
         self.assertEqual(ar.provider_tier("ollama:qwen2.5:3b"), LIGHT)
-        self.assertIsNone(ar.provider_tier("gemini"))
+        self.assertEqual(ar.provider_tier("gemini"), MID)     # free backup only
+        self.assertIsNone(ar.provider_tier("grok"))
         self.assertIsNone(ar.provider_tier("claude-cli-fable"))
 
     def test_provider_family(self):
