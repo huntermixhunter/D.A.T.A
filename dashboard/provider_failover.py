@@ -64,7 +64,7 @@ FALLBACK = {
 }
 
 FAMILY_LABEL = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "grok": "Grok",
-                "ollama": "Ollama"}
+                "openrouter": "OpenRouter", "ollama": "Ollama"}
 
 # Settings choice for the backup model. "auto" uses FALLBACK above; any other
 # value is a provider id the user picked in Settings.
@@ -74,8 +74,9 @@ CLAUDE_POLL_SECS = 300      # get_usage refresh while idle
 CODEX_POLL_SECS = 60        # session-file scan (cheap)
 CODEX_LOGIN_POLL_SECS = 300
 UNKNOWN_RESET_SECS = 15 * 60  # retry window when a reset time cannot be parsed
-# Most handoffs one Auto turn may make: Claude, ChatGPT, Gemini, local model.
-MAX_HANDOFFS = 3
+# Most handoffs one Auto turn may make: Claude, ChatGPT, Gemini, OpenRouter,
+# local model.
+MAX_HANDOFFS = 4
 
 
 def family(provider_id: str) -> str | None:
@@ -88,6 +89,8 @@ def family(provider_id: str) -> str | None:
         return "gemini"
     if pid.startswith("grok"):
         return "grok"     # no automatic partner; the Settings backup applies
+    if pid.startswith("openrouter"):
+        return "openrouter"
     if pid.startswith("ollama"):
         return "ollama"   # local and free: never limited, so a safe backup
     return None
@@ -730,7 +733,10 @@ class TurnCtx:
         if self.limit is not None:
             return
         self.limit = lim
-        if self.family:
+        # no_mark: the model cannot answer this turn for a reason that is not
+        # a usage limit (a setup problem the runner tracks itself), so hand
+        # the turn on without recording a limit window.
+        if self.family and not lim.get("no_mark"):
             mark_limited(self.family, lim.get("kind", "usage"), lim.get("resets_at"))
         if not self.allow_handoff:
             self.skip_reason = "this turn is already a failover turn"
@@ -766,6 +772,18 @@ def claim_limit_text(text: str) -> bool:
         return False
     lim = match_limit(text, ctx.family)
     if not lim:
+        return False
+    ctx.record_limit(lim)
+    return ctx.handoff_to is not None
+
+
+def claim_limit(lim: dict) -> bool:
+    """Runner hook for a provider that reports its limits as structured
+    errors (OpenRouter) rather than as text: lim is {kind, resets_at, label}
+    plus optional no_mark. Returns True when the turn will be handed off, so
+    the runner should stay quiet about the error."""
+    ctx = current()
+    if ctx is None or not isinstance(lim, dict):
         return False
     ctx.record_limit(lim)
     return ctx.handoff_to is not None
@@ -862,7 +880,7 @@ def run_turn(provider_id: str, message: str, project_path: str, sse, *,
     `next_for(pid, tried)` is optional. Given the provider that ran out and
     the families already tried this turn, it returns the provider to take
     over, or None. Auto passes its own chain here, so one turn can go Claude,
-    ChatGPT, Gemini, local model (at most MAX_HANDOFFS handoffs, never back to
+    ChatGPT, Gemini, OpenRouter, local model (at most MAX_HANDOFFS handoffs, never back to
     a family that already ran out). Without it the Settings backup applies,
     with one handoff at most.
     """

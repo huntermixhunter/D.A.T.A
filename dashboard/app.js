@@ -818,7 +818,12 @@ function showPanel(name) {
 // ── Open a path in Windows Explorer ──────────────────────
 function openPath(path) {
   if (!path) return;
-  fetch(`${API_BASE}/open?path=${encodeURIComponent(path)}`)
+  // POST only: the bridge refuses GET /open, so an image or link inside a
+  // reply can never launch anything.
+  fetch(`${API_BASE}/open`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  })
     .then(r => r.json())
     .then(d => { if (d.error) addLog(`Open failed: ${d.error}`); })
     .catch(() => addLog('Bridge offline — cannot open path'));
@@ -2624,7 +2629,7 @@ function _inlineMd(text) {
     }
     if (!IMG_EXT_RE.test(url)) {
       const safe = url.replace(/"/g, '&quot;');
-      return stash(`<code class="md-code md-path" data-open-path="${safe}" title="Open ${url}">${url}</code>`);
+      return stash(`<code class="md-code md-path" data-open-path="${safe}" title="Open ${safe}">${url}</code>`);
     }
     const safePath = url.replace(/"/g, '&quot;');
     const src      = `${API_BASE}/file?path=${encodeURIComponent(url)}`;
@@ -6949,6 +6954,7 @@ const PROVIDER_PILL_MAP = {
   'codex-mini':        { text: 'CODEX GPT-6 LUNA',     cls: 'green'  },
   'gemini':            { text: 'GEMINI 4 HYDROGEN',    cls: 'blue'   },
   'grok':              { text: 'XAI GROK (LATEST)',    cls: 'orange' },
+  'openrouter':        { text: 'OPENROUTER FREE',      cls: 'blue'   },
   'ollama':            { text: 'OLLAMA',               cls: 'purple' },
   'ollama-small':      { text: 'QWEN 3B (LOCAL)',      cls: 'teal'   },
 };

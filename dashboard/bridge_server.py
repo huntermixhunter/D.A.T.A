@@ -1309,6 +1309,20 @@ from model_capabilities import (
 )
 
 import provider_failover as _failover   # subscription usage meter + usage-limit failover
+import openrouter_free as _orf          # OpenRouter free backup (shared with LCARS)
+
+# Checked in order, like _load_env_files: the install folder's .env, then
+# the legacy hermes one. Re-read when a file changes, so a key added while
+# the bridge runs works without a restart.
+_OPENROUTER_ENV_FILES = (Path(__file__).parent.parent / ".env",
+                         Path.home() / "AppData" / "Local" / "hermes" / ".env")
+
+
+def _openrouter_key() -> str:
+    try:
+        return _orf.read_key(_OPENROUTER_ENV_FILES)
+    except Exception:
+        return ""
 
 _CODEX_CATALOG = read_codex_catalog()
 _CODEX_SOL_MODEL = codex_sol_model(_CODEX_CATALOG)
@@ -1419,6 +1433,19 @@ PROVIDERS = {
         "kind":        "subprocess",
         "executables": ["grok", "grok.exe"],
         "install_hint": "Install Grok Build from https://x.ai/cli   (then run `grok login`)",
+    },
+    # OpenRouter's free router: one OpenAI-style endpoint that picks a free
+    # model able to call tools. Free, and always read-only here. Auto uses it
+    # after Gemini and before the local model. Logic in openrouter_free.py
+    # (shared with LCARS).
+    "openrouter": {
+        "label":       "OpenRouter Free (cloud backup, read-only)",
+        "model":       "openrouter/free",
+        "kind":        "openrouter",
+        "install_hint": "Free, no card: sign in at https://openrouter.ai then create a key at "
+                        "https://openrouter.ai/settings/keys and add a line OPENROUTER_API_KEY=<key> "
+                        "to the .env file in your DATA folder (picked up without a restart). Free "
+                        "endpoints may log or train on what they are sent.",
     },
     "ollama": {
         "label":       "Qwen2.5-Coder 7B (Local, Free)",
@@ -1669,6 +1696,8 @@ def _provider_available(provider_id: str) -> bool:
     if kind == "http":
         # Ollama: just check the executable exists (we won't ping the daemon every page load)
         return bool(_provider_executable(provider_id))
+    if kind == "openrouter":
+        return bool(_openrouter_key())
     return False
 
 
@@ -5530,13 +5559,15 @@ def tool_web_search(query: str) -> str:
             "and answer only from what you know for certain, labeled as unverified.")
 
 
-def tool_web_extract(url: str) -> str:
-    """Fetch a URL and return readable text (strips HTML tags)."""
+def tool_web_extract(url: str, opener=None) -> str:
+    """Fetch a URL and return readable text (strips HTML tags). `opener` lets
+    a caller supply its own urllib opener (the OpenRouter backup passes one
+    that refuses redirects to private addresses)."""
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         })
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with (opener.open if opener is not None else urllib.request.urlopen)(req, timeout=15) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
 
         # Strip scripts, styles, nav boilerplate
@@ -8477,7 +8508,9 @@ def _recent_conversation_block(history=None) -> str:
             asks += 1
         else:
             limit = HISTORY_LAST_REPLY if replies == 0 else HISTORY_OLDER_REPLY
-            line = "Data: " + _history_clip_tail(m["content"], limit)
+            who = ("OpenRouter free backup model (unverified, not Data)"
+                   if m.get("source") == "openrouter" else "Data")
+            line = f"{who}: " + _history_clip_tail(m["content"], limit)
             replies += 1
         if picked and used + len(line) > HISTORY_CHAR_BUDGET:
             break
@@ -8802,7 +8835,7 @@ def _router_log(limit: int = 50) -> list:
 # models; anything metered or unknown is never a candidate. "free" models are
 # backups: Auto uses them only when no subscription model can answer.
 SPEND_CLASS = {"claude": "subscription", "codex": "subscription", "gemini": "free",
-               "ollama": "local"}
+               "openrouter": "free", "ollama": "local"}
 # Pinned versions and legacy duplicates stay out of Auto: it uses the latest
 # alias of each tier, so a pinned model is only used when picked by hand.
 _AUTO_EXCLUDED = {
@@ -8810,14 +8843,16 @@ _AUTO_EXCLUDED = {
     "claude-cli-opus-48": "pinned version (Auto uses the latest Opus)",
     "codex-mini": "older duplicate of the fast ChatGPT model",
 }
-_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "ollama": "Local model"}
+_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "openrouter": "OpenRouter",
+                 "ollama": "Local model"}
 # Free backups that are full agents (they can edit files and run commands), so
 # they get every tool when the work needs the strongest model. Local models
 # always run read-only.
 _AUTO_BACKUP_ACTS = {"gemini"}
 # Backup order inside the router's backup pass (lower first). Free cloud tiers
 # always come before local models; among local models, the stronger first.
-_AUTO_BACKUP_RANK = {"gemini": 0, "ollama": 1, "ollama-small": 2}
+# Gemini leads the cloud tiers because it can act; OpenRouter is read-only.
+_AUTO_BACKUP_RANK = {"gemini": 0, "openrouter": 1, "ollama": 1, "ollama-small": 2}
 # Auto never hands a turn to a Gemini that will only reply "please sign in".
 # A signed-out record older than this is re-checked in the background with
 # the free model listing, so a sign-in from the terminal is picked up.
@@ -8921,7 +8956,8 @@ def _auto_candidates(snap: dict | None = None) -> list:
         spend = SPEND_CLASS.get(fam, "unknown")
         c = {"pid": pid, "label": cfg.get("label", pid), "family": fam, "tier": tier,
              "eligible": False, "why_not": "", "vision": pid in _MULTIMODAL_PROVIDERS,
-             "local": fam == "ollama", "read_only_ok": fam in ("claude", "gemini", "ollama"),
+             "local": fam == "ollama",
+             "read_only_ok": fam in ("claude", "gemini", "openrouter", "ollama"),
              "headroom_pct": None, "cost_rank": 0, "spend_class": spend,
              "reserve": spend == "free", "acts": pid in _AUTO_BACKUP_ACTS,
              "backup_rank": _AUTO_BACKUP_RANK.get(pid, 3 if fam == "ollama" else 9),
@@ -8933,6 +8969,11 @@ def _auto_candidates(snap: dict | None = None) -> list:
             why = _AUTO_EXCLUDED[pid]
         elif fam not in SPEND_CLASS:
             why = "not in the Auto pool"
+        elif fam == "openrouter" and not _openrouter_key():
+            why = ("no OpenRouter key yet (free, no card: create one at openrouter.ai and add "
+                   "OPENROUTER_API_KEY to the .env file in your DATA folder)")
+        elif fam == "openrouter" and _openrouter_hold():
+            why = _openrouter_hold()
         elif not _auto_installed(pid):
             why = "not installed"
         elif fam == "codex" and _codex_auth_mode() != "chatgpt":
@@ -9304,8 +9345,9 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
                    fallback=d.fallback, cache_warm=d.cache_warm, bias=d.bias, router_version=d.router_version,
                    catalog_version=d.catalog_version, decided_ms=d.decided_ms, read_only=read_only)
         rec["_auto_tier"] = work_tier
-        # A local backup has nothing stronger to hand a retry to.
-        rec["_no_retry"] = backup and _auto_router.provider_family(pid) == "ollama"
+        # A read-only backup (OpenRouter, local) has nothing stronger to hand a
+        # retry to, and an OpenRouter retry spends free requests for nothing.
+        rec["_no_retry"] = backup and _auto_router.provider_family(pid) in ("ollama", "openrouter")
         effort, effort_auto = _route_effort(rec, pid, tier, d, settings, min_tier is not None)
         rec.update(effort=effort, effort_auto=effort_auto)
         ms = getattr(_route_ctx, "marker_state", None)
@@ -10764,6 +10806,651 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
     send_sse('done', '')
 
 
+# ── OpenRouter free backup (router 1.4.0) ───────────────────────────────────
+# One OpenAI-style endpoint, openrouter/free, that picks a random free model
+# able to call tools. Auto uses it after Gemini's free tier and before the
+# local model. Always read-only, on every turn and on a manual pick too:
+# whatever it reads leaves this machine for a free endpoint that may log or
+# train on it, and the model behind the router changes between requests.
+# Request body, stream parser and error rules live in openrouter_free.py.
+OPENROUTER_MAX_ROUNDS = 6        # each round is one request out of 50 a day
+OPENROUTER_MAX_TOOL_CHARS = 12000
+OPENROUTER_TIMEOUT = 120
+OPENROUTER_TOOLS = ("web_search", "web_extract", "read_file", "list_directory",
+                    "search_history", "recall_memory", "load_skill")
+# A setup problem (refused key, privacy settings, negative balance, no
+# network) or a short capacity problem seen on a recent turn: Auto stops
+# offering OpenRouter until the hold runs out or the key changes.
+_OR_HOLD = {"until": 0.0, "why": "", "key": ""}
+_OR_HOLD_SECS = 30 * 60
+_OR_LIMIT_LABEL = {
+    "daily": "free daily limit", "minute": "free per-minute limit", "rate": "free per-minute limit",
+    "upstream": "free-model capacity limit", "unavailable": "free-model capacity limit",
+    "privacy": "privacy-setting block", "auth": "API key problem", "nokey": "API key problem",
+    "credits": "account balance block", "other": "request error",
+}
+# Only OpenRouter's own request allowances are usage limits. Anything else
+# hands the turn on without marking a limit window.
+_OR_LIMIT_KINDS = frozenset({"daily", "minute", "rate"})
+# Busy or unavailable free models: Auto skips OpenRouter briefly instead.
+_OR_SHORT_HOLDS = {"upstream": 2 * 60, "unavailable": 5 * 60}
+# The runner's own wait before a retry. Tests replace this one name; patching
+# time.sleep itself would make the bridge's background loops spin.
+_or_sleep = time.sleep
+# Files never read on this provider's behalf: anything that looks like it
+# holds a key, token, password, login or wallet.
+_OR_SECRET_NAME_RE = re.compile(
+    r"^\.env(\..*)?$|^\.(netrc|npmrc|pypirc|git-credentials|pgpass)$|^auth\.json$"
+    r"|^id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|pfx|p12|kdbx|jks|keystore|ppk|gpg)$"
+    r"|secret|token|credential|password|passwd|cookie|api[_-]?key|private[_-]?key"
+    r"|keypair|wallet|mnemonic|seed[_-]?phrase",
+    re.I)
+_OR_SECRET_DIRS = ("/.ssh/", "/.aws/", "/.gnupg/", "/.azure/", "/.kube/", "/.docker/",
+                   "/.config/gcloud/", "/secrets/")
+_OR_SECRET_MSG = ("that file looks like it holds keys, tokens or passwords, so it is never sent "
+                  "to a free model")
+_OR_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}$")
+# Credential-shaped text, scrubbed from everything this provider is sent
+# (prompts and tool results), so a key pasted into a chat or sitting in a
+# readable file never reaches a free endpoint.
+_OR_REDACT_RES = tuple(re.compile(p, f) for p, f in (
+    (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
+    (r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}", 0),
+    (r"\bsk-[A-Za-z0-9_\-]{16,}", 0),
+    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}", 0),
+    (r"\bxox[abposr]-[A-Za-z0-9-]{10,}", 0),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
+    (r"\bAIza[0-9A-Za-z_\-]{35}", 0),
+    (r"\bre_[A-Za-z0-9_]{20,}", 0),
+    (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", 0),
+    (r"\bbearer\s+[A-Za-z0-9._\-~+/]{20,}=*", re.I),
+    (r"\b0x[0-9a-fA-F]{64}\b", 0),
+    (r"\b[1-9A-HJ-NP-Za-km-z]{80,90}\b", 0),
+    (r"\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*\]", 0),
+))
+_OR_ASSIGN_RE = re.compile(
+    r"([\"']?[\w.\-]{0,40}(?:api[_\-]?key|secret|token|passw(?:or)?d|pwd|private[_\-]?key"
+    r"|access[_\-]?key|[_\-]key)[\w.\-]{0,20}[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{8,})", re.I)
+
+
+def _or_redact(text) -> str:
+    """Hide credential-shaped strings. Names stay, values become [REDACTED]."""
+    text = "" if text is None else str(text)
+    for rx in _OR_REDACT_RES:
+        text = rx.sub("[REDACTED]", text)
+    return _OR_ASSIGN_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+
+
+def _or_within(path, root) -> bool:
+    p = os.path.normcase(str(path)).rstrip("\\/")
+    r = os.path.normcase(str(root)).rstrip("\\/")
+    return p == r or p.startswith(r + os.sep)
+
+
+def _or_resolved(p):
+    try:
+        return Path(p).expanduser().resolve()
+    except Exception:
+        return None
+
+
+def _or_denied_roots() -> list:
+    """Folders never read for this provider, even inside an allowed one."""
+    home = Path.home()
+    roots = [HERMES_DIR, home / "AppData", home / ".claude", home / ".codex", home / ".config",
+             home / "Library"]
+    roots += [Path(os.environ[v]) for v in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA")
+              if os.environ.get(v)]
+    return [r for r in (_or_resolved(x) for x in roots) if r is not None]
+
+
+def _or_allowed_roots(project_path: str = "") -> list:
+    """The Documents folder and the active project. A project at the home
+    folder, a drive root or anything above home never counts: it would open
+    every app-data and settings folder too."""
+    home = _or_resolved(Path.home()) or Path.home()
+    cands = [Path.home() / "Documents", Path.home() / "OneDrive" / "Documents"]
+    proj = project_path or _project_path
+    if proj:
+        cands.append(Path(proj))
+    out = []
+    for c in cands:
+        r = _or_resolved(c)
+        if r is None or r == Path(r.anchor) or _or_within(home, r):
+            continue
+        out.append(r)
+    return out
+
+
+def _or_path_refusal(path: str, project_path: str = "") -> str:
+    """'' when this provider may read the path, else why not. String checks
+    run before anything touches the filesystem, so a network share is never
+    contacted (contacting one would hand over this account's password hash)."""
+    raw = str(path or "").strip().strip('"')
+    if not raw:
+        return "a path is required"
+    norm = raw.replace("\\", "/")
+    if norm.startswith("//") or norm.lower().startswith("file:"):
+        return "network shares and device paths cannot be opened on this backup model"
+    if ":" in (norm[2:] if re.match(r"^[A-Za-z]:", norm) else norm):
+        return "that path form cannot be opened on this backup model"
+    if _or_secret_path(raw):
+        return _OR_SECRET_MSG
+    real = _or_resolved(raw)
+    if real is None:
+        return "that path could not be checked, so it cannot be opened on this backup model"
+    if _or_secret_path(str(real)):
+        return _OR_SECRET_MSG
+    exact = {os.path.normcase(str(r)) for r in (_or_resolved(COMPUTER_MEMORY_FILE), _or_resolved(LOG_FILE)) if r}
+    if os.path.normcase(str(real)) in exact:
+        return ""
+    if any(_or_within(real, d) for d in _or_denied_roots()):
+        return "app data and settings folders cannot be read on this backup model"
+    root = next((r for r in _or_allowed_roots(project_path) if _or_within(real, r)), None)
+    if root is None:
+        return "only your Documents folder and the active project can be read on this backup model"
+    if any(part.startswith(".") and part not in (".", "..")
+           for part in Path(os.path.relpath(real, root)).parts):
+        return "hidden files and folders cannot be read on this backup model"
+    return ""
+
+_OPENROUTER_WORKING_RULES = """## Working rules for this backup model
+
+You are a free backup model with a short tool budget: every tool round counts
+against a small daily allowance, and a confidently wrong answer costs the
+Captain far more than a short honest one.
+
+1. NEVER invent a fact about this system. If the Captain asks how something
+   works, where a file lives, or why something broke, read the file or log and
+   quote it. If you have not read it this turn, say so plainly.
+2. One tool call at a time, and read the result before the next. If a tool
+   errors or returns nothing, do not reissue it with reworded arguments.
+3. You have at most {rounds} tool rounds. Plan the shortest path; one or two
+   searches or reads are usually enough.
+4. Once you have the answer, stop calling tools and write it.
+5. Your tools are read-only: web search, page reading, file reading, folder
+   listing and memory search. There is no shell, no editing, no mail, no
+   calendar and no desktop control. Only the Documents folder, the active
+   project, the memory file and the bridge log can be read; files that hold
+   keys, tokens or passwords are refused, anything that looks like a key is
+   shown as [REDACTED], and pages on this computer or its network cannot be
+   opened. A refusal is final: do not retry it with another path.
+6. If web_search fails, or its results are about something other than the
+   question, do not fill the gap from memory. Say search is not giving usable
+   results, and label anything you add as unverified.
+7. Call tools only through the tool mechanism. Never write tool-call markup in
+   your reply.
+""".format(rounds=OPENROUTER_MAX_ROUNDS - 1)
+
+
+def _openrouter_hold() -> str:
+    """Why Auto should not offer OpenRouter right now, or ''. A different key
+    clears the hold at once, so fixing a refused key works immediately."""
+    if time.time() >= _OR_HOLD["until"]:
+        return ""
+    if _OR_HOLD.get("key") and _OR_HOLD["key"] != _orf.mask_key(_openrouter_key()):
+        return ""
+    return _OR_HOLD["why"]
+
+
+def _openrouter_set_hold(why: str, secs: float = _OR_HOLD_SECS) -> None:
+    _OR_HOLD.update(until=time.time() + secs, why=why, key=_orf.mask_key(_openrouter_key()))
+
+
+def _openrouter_runtime_block(status: str) -> str:
+    model = PROVIDERS.get("openrouter", {}).get("model", _orf.FREE_ROUTER)
+    return (
+        f"## Runtime Configuration\n"
+        f"You are a free model picked by OpenRouter's free router (`{model}`), answering as "
+        f"a backup because the Captain's subscription models cannot take this turn. If the "
+        f"Captain asks what model you are, say you are a free model chosen by OpenRouter's "
+        f"free router, and that the exact model is named in this reply's activity log. You "
+        f"are NOT Claude and NOT GPT. Auto mode picks the model for each turn, and this turn "
+        f"it is you."
+        f"{chr(10) * 2 + status if status else ''}\n\n"
+        f"This turn is read-only. You can search the web, read pages, read files, list folders "
+        f"and search past conversations. You cannot edit files, run commands, send anything, "
+        f"or schedule tasks. If the request needs any of that, say in one line that it needs "
+        f"Claude or ChatGPT once their limits reset, and stop.\n\n"
+        f"Detail this prompt does not carry lives on disk. Read it rather than guessing:\n"
+        f"- Full persistent memory: {COMPUTER_MEMORY_FILE}\n"
+        f"- Bridge log: {LOG_FILE}"
+    )
+
+
+def _openrouter_working_rules() -> str:
+    return _OPENROUTER_WORKING_RULES
+
+
+
+# Retail has no hand-written local briefing, so the backup prompt carries the
+# start of the memory file and points at the rest on disk.
+OPENROUTER_SOUL_CHARS = 8000
+OPENROUTER_MEMORY_CHARS = 6000
+
+
+def _or_capped(text: str, limit: int, where) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit("\n", 1)[0]
+    return cut + f"\n\n[Continues in {where}; read it when a question needs more.]"
+
+
+def _openrouter_status() -> str:
+    """Which subscription models are at their limit, so a question about why
+    the usual model is not answering gets a factual reply."""
+    parts = []
+    for fam, label in (("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini")):
+        try:
+            until = _failover.limited_until(fam)
+        except Exception:
+            until = None
+        if until:
+            when = _failover._fmt_time(until)
+            parts.append(f"{label} is at its usage limit{' until ' + when if when else ''}")
+    return ("Model status right now: " + "; ".join(parts) + ".") if parts else ""
+
+
+def _load_soul_openrouter() -> str:
+    """Compact system prompt for the OpenRouter free backup: identity, the
+    start of the persistent memory, runtime truth and working rules. Leaves
+    out the skills manifest, marker documentation and source-file index: a
+    read-only backup cannot use them, and every character goes to a free
+    endpoint that may log it."""
+    soul = ""
+    try:
+        sp = HERMES_DIR / "SOUL.md"
+        if sp.exists():
+            soul = sp.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        soul = ""
+    soul = _or_capped(soul, OPENROUTER_SOUL_CHARS, HERMES_DIR / "SOUL.md") if soul \
+        else _COMPUTER_IDENTITY.strip()
+    parts = [_active_captain_block() + soul]
+    mem = ""
+    try:
+        if COMPUTER_MEMORY_FILE.exists():
+            mem = COMPUTER_MEMORY_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        mem = ""
+    if mem:
+        parts.append("## Your Persistent Memory\n"
+                     + _or_capped(mem, OPENROUTER_MEMORY_CHARS, COMPUTER_MEMORY_FILE))
+    parts.append(_openrouter_runtime_block(_openrouter_status()))
+    parts.append(_openrouter_working_rules())
+    return "\n\n".join(parts)
+
+
+def _or_secret_path(path: str) -> bool:
+    """True when a path looks like it holds secrets. Checks the path as given
+    and as resolved, so '..' and links cannot slip past."""
+    if not path:
+        return False
+    forms = {str(path)}
+    try:
+        forms.add(str(Path(path).expanduser().resolve()))
+    except Exception:
+        pass
+    for f in forms:
+        norm = "/" + f.replace("\\", "/").strip("/").lower() + "/"
+        name = norm.strip("/").rsplit("/", 1)[-1]
+        if _OR_SECRET_NAME_RE.search(name) or any(d in norm for d in _OR_SECRET_DIRS):
+            return True
+    return False
+
+
+def _or_url_refusal(url: str) -> str:
+    """'' for a public http(s) link, else why it is refused. Blocks file://,
+    localhost (the bridge serves files there) and private or reserved
+    addresses, so a free model cannot read this machine through a URL."""
+    import ipaddress
+    import socket
+    try:
+        u = urllib.parse.urlsplit((url or "").strip())
+        port = u.port
+    except ValueError:
+        return "that is not a valid link"
+    local = "addresses on this computer or its network cannot be opened on this backup model"
+    if (u.scheme or "").lower() not in ("http", "https"):
+        return "only http and https links can be opened on this backup model"
+    host = (u.hostname or "").lower().rstrip(".")
+    if (not host or host == "localhost"
+            or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))):
+        return local
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if u.scheme.lower() == "https" else 80),
+                                   type=socket.SOCK_STREAM)
+    except OSError:
+        # Refuse what cannot be checked: an odd host form (such as hex
+        # 0x7f000001) may still resolve to this machine at fetch time.
+        return "that address could not be looked up, so it cannot be opened on this backup model"
+    if not infos:
+        return "that address could not be looked up, so it cannot be opened on this backup model"
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
+            return local
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+            return local
+    return ""
+
+
+class _OrRedirectGuard(urllib.request.HTTPRedirectHandler):
+    """Re-checks every redirect, so a public page cannot bounce the fetch to
+    localhost or a private address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        why = _or_url_refusal(newurl)
+        if why:
+            raise urllib.error.HTTPError(newurl, code, f"redirect refused: {why}", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _or_check_peer(conn) -> None:
+    """After connecting, before the request is sent: the address actually
+    reached must be public. Closes the gap between _or_url_refusal's lookup
+    and the fetch's own (DNS rebinding onto this machine or its network)."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(conn.sock.getpeername()[0]).split("%", 1)[0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        ok = ip.is_global and not ip.is_multicast and (mapped is None or mapped.is_global)
+    except Exception:
+        ok = False
+    if not ok:
+        try:
+            conn.sock.close()
+        except Exception:
+            pass
+        conn.sock = None
+        raise OSError("refused: that link resolved to this computer or its network")
+
+
+import http.client as _or_http   # noqa: E402
+
+
+class _OrHTTPConnection(_or_http.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _or_check_peer(self)
+
+
+class _OrHTTPSConnection(_or_http.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _or_check_peer(self)
+
+
+class _OrHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_OrHTTPConnection, req)
+
+
+class _OrHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_OrHTTPSConnection, req, context=self._context)
+
+
+def _or_opener():
+    """urllib opener for this provider's page reads: no proxy, every
+    connection pinned to a public address, every redirect re-checked."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _OrHTTPHandler,
+                                       _OrHTTPSHandler, _OrRedirectGuard)
+
+
+def _or_tools() -> list:
+    """OpenAI-shaped schemas for the read-only tools this backup gets."""
+    allowed = set(OPENROUTER_TOOLS) & _READ_ONLY_TOOLS
+    return [{"type": "function", "function": {
+                "name": t["name"], "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}}
+            for t in TOOLS if t["name"] in allowed]
+
+
+def _or_run_tool(name: str, args: dict, project_path: str = "") -> str:
+    """Run one tool for the OpenRouter backup, with its privacy guards. Every
+    result is scrubbed of credential-shaped text before the model sees it."""
+    if name not in OPENROUTER_TOOLS or name not in _READ_ONLY_TOOLS:
+        return (f"Blocked: {name} is not available on this free backup model. It can only search "
+                "the web, read pages and files, list folders and search memory.")
+    args = dict(args or {})
+    if name in ("read_file", "list_directory"):
+        target = str(args.get("path") or "")
+        if not target and name == "list_directory":
+            target = str(project_path or _project_path or _active_cwd())
+        why = _or_path_refusal(target, project_path)
+        if why:
+            log.info(f"[OPENROUTER] refused {name} {target[:120]!r}: {why}")
+            return f"Blocked: {why}."
+        args["path"] = target
+    elif name == "load_skill":
+        sk = str(args.get("skill_name") or "")
+        if ".." in sk or not _OR_SKILL_NAME_RE.match(sk):
+            return "Blocked: a skill name is a plain name from the skills list, not a path."
+    elif name == "search_history":
+        try:
+            k = max(1, min(int(args.get("k") or 5), 5))
+        except (TypeError, ValueError):
+            k = 5
+        args.update(scope="current", k=k)      # this pane only, never every pane
+    elif name == "web_extract":
+        url = str(args.get("url") or "")
+        why = _or_url_refusal(url)
+        if why:
+            log.info(f"[OPENROUTER] refused url {url[:120]!r}: {why}")
+            return f"Blocked: {why}."
+        log.info(f"[TOOL] web_extract (guarded) {url[:120]}")
+        return _or_redact(tool_web_extract(url, opener=_or_opener()))
+    return _or_redact(execute_tool(name, args))
+
+
+def ask_openrouter_stream(message: str, project_path: str, send_sse) -> None:
+    """OpenRouter free backup runner: a short read-only tool loop. The first
+    round lets openrouter/free pick a free model; later rounds stay on that
+    model so one model owns the tool-call thread. Each round is one request
+    out of the free daily allowance, so the last round must answer without
+    tools. A limit or setup problem goes to provider_failover, which hands
+    the turn to the next model (the local one) when it can."""
+    global _session_turns
+    pid = _current_provider_id()
+    if PROVIDERS.get(pid, {}).get("kind") != "openrouter":
+        pid = "openrouter"
+    router_model = PROVIDERS.get(pid, {}).get("model") or _orf.FREE_ROUTER
+    key = _openrouter_key()
+    model = router_model
+    in_tok = out_tok = 0
+    final_text = ""            # the last round's text: the answer itself
+    shown = [""]               # everything streamed to the Captain this turn
+    fresh = [True]             # no text yet this round
+    think = [""]
+    answered_by = []
+    problem = None
+    status = 0
+    seen = {}
+    # Dropped for the rest of this turn only, and only when OpenRouter names
+    # the price as the reason no endpoint fits. The model id stays free.
+    price_cap = True
+
+    def on_text(piece):
+        if fresh[0]:
+            fresh[0] = False
+            if shown[0] and not shown[0].endswith("\n"):
+                shown[0] += "\n\n"           # keep one round's text off the next
+                send_sse("token", "\n\n")
+        shown[0] += piece
+        send_sse("token", piece)
+
+    def on_reasoning(piece):
+        think[0] += piece
+        if len(think[0]) >= 160:
+            send_sse("thinking", think[0].strip()[:300])
+            think[0] = ""
+
+    if not key:
+        problem = {"kind": "nokey", "message": "no OpenRouter key", "hold": False}
+    else:
+        tools = _or_tools()
+        messages = [{"role": "system", "content": _or_redact(_load_soul_openrouter())},
+                    {"role": "user", "content": _or_redact(_build_history_prompt(message, project_path))}]
+        send_sse("thinking", f"*OpenRouter free backup, read-only ({len(tools)} tools)*")
+        log.info(f"[OPENROUTER] start key={_orf.mask_key(key)} tools={len(tools)} "
+                 f"system_len={len(messages[0]['content'])} prompt_len={len(messages[1]['content'])}")
+        retried = set()
+        rnd = 0
+        while rnd < OPENROUTER_MAX_ROUNDS:
+            last = rnd == OPENROUTER_MAX_ROUNDS - 1
+            body = _orf.build_body(model, messages, tools, tool_choice="none" if last else None)
+            if not price_cap:
+                body = _orf.without_price_cap(body)
+            before = len(shown[0])
+            fresh[0] = True
+            res, status, hdrs = _orf.chat(body, key, on_text, on_reasoning, timeout=OPENROUTER_TIMEOUT)
+            if res.error is None and status == 200 and not res.done:
+                # A dropped stream is a transient upstream failure (one retry
+                # if nothing was shown yet, then hand on), not a setup problem.
+                res.error = {"code": 502, "message": "the stream ended before the reply was complete"}
+            if res.error is not None or status != 200:
+                info = _orf.classify_error(status, res.error, hdrs)
+                kind = info["kind"]
+                log.warning(f"[OPENROUTER] round={rnd + 1} model={model} status={status} kind={kind} "
+                            f"msg={str(info.get('message'))[:200]!r}")
+                if len(shown[0]) == before:           # nothing shown this round: safe to retry
+                    if kind in ("unavailable", "upstream") and model != router_model and "unpin" not in retried:
+                        retried.add("unpin")
+                        model = router_model          # let the router pick another free model
+                        continue
+                    if (kind == "unavailable" and price_cap and "cap" not in retried
+                            and re.search(r"price", str(info.get("message") or ""), re.I)):
+                        retried.add("cap")
+                        price_cap = False
+                        log.warning("[OPENROUTER] no endpoint under the zero price cap; retrying this "
+                                    "turn without the cap (model id is still a free one)")
+                        continue
+                    if kind == "rate":
+                        left = _orf.daily_left(_orf.fetch_key_info(key))
+                        if left == 0 or (left is None
+                                         and _orf.requests_today() >= _orf.FREE_DAILY_REQUESTS):
+                            info.update(kind="daily", resets_at=_orf.next_utc_midnight())
+                            kind = "daily"
+                    if kind in ("upstream", "minute", "rate") and kind not in retried:
+                        wait = float(info.get("retry_after") or 3.0)
+                        if wait <= 20:
+                            retried.add(kind)
+                            send_sse("thinking", f"*OpenRouter is busy; trying again in {wait:.0f}s*")
+                            _or_sleep(wait)
+                            continue
+                problem = info
+                break
+            u = res.usage or {}
+            in_tok += int(u.get("prompt_tokens") or 0)
+            out_tok += int(u.get("completion_tokens") or 0)
+            if think[0].strip():
+                send_sse("thinking", think[0].strip()[:300])
+                think[0] = ""
+            if res.model and res.model not in answered_by:
+                answered_by.append(res.model)
+                send_sse("thinking", f"*Answering on {res.model}*")
+                log.info(f"[OPENROUTER] round={rnd + 1} model={res.model}")
+            if model == router_model and res.model != router_model and _orf.is_free_model(res.model):
+                model = res.model                     # stay on the model the router picked
+            calls = [] if last else res.tool_calls
+            if not calls:
+                final_text = res.text
+                if res.finish_reason == "length":
+                    tail = "\n\n(The free model hit its reply length limit, so this answer may be cut short.)"
+                    on_text(tail)
+                    final_text += tail
+                break
+            messages.append({"role": "assistant", "content": res.text or None, "tool_calls": calls})
+            for tc in calls:
+                name = tc["function"]["name"]
+                args = _orf.parse_arguments(tc["function"]["arguments"])
+                label = _TOOL_LABELS.get(name, name.replace("_", " ").title())
+                raw_d = str(args.get("query") or args.get("url") or args.get("path") or "")
+                detail = Path(raw_d).name if name == "read_file" and raw_d else raw_d[:60]
+                send_sse("thinking", f"{label}{' ' + detail if detail else ''}")
+                sig = (name, json.dumps(args, sort_keys=True, default=str))
+                if sig in seen:
+                    result = ("DUPLICATE CALL BLOCKED: you already ran this exact call this turn and "
+                              "got: " + seen[sig] + " Use what you have or try something different.")
+                else:
+                    _note_tool_use(name)
+                    try:
+                        result = str(_or_run_tool(name, args, project_path))
+                    except Exception as e:
+                        result = f"Tool error: {e}"
+                    seen[sig] = result.replace("\n", " ").strip()[:160]
+                if len(result) > OPENROUTER_MAX_TOOL_CHARS:
+                    cut = len(result) - OPENROUTER_MAX_TOOL_CHARS
+                    result = result[:OPENROUTER_MAX_TOOL_CHARS] + f"\n\n[... {cut} characters truncated ...]"
+                if rnd + 2 >= OPENROUTER_MAX_ROUNDS:
+                    result += ("\n\nSYSTEM: your next reply is your last. Answer the Captain now with "
+                               "what you have; no more tools.")
+                preview = result.replace("\n", " ").strip()[:90]
+                if preview:
+                    send_sse("thinking", f"  → {preview}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+            rnd += 1
+
+    if think[0].strip():
+        send_sse("thinking", think[0].strip()[:300])
+    handed_off = False
+    if problem is not None:
+        kind = problem.get("kind", "other")
+        if kind == "nokey":
+            reason = ("OpenRouter has no API key yet. It is free with no card: create one at "
+                      f"{_orf.KEYS_PAGE} and add OPENROUTER_API_KEY=<key> to the hermes .env")
+        else:
+            reason = _orf.plain_reason(problem)
+        unreachable = kind == "other" and not problem.get("code")
+        if problem.get("hold"):
+            _openrouter_set_hold(reason)
+        elif kind in _OR_SHORT_HOLDS:
+            _openrouter_set_hold(reason, _OR_SHORT_HOLDS[kind])
+        elif unreachable:
+            _openrouter_set_hold("OpenRouter could not be reached", 5 * 60)
+        is_limit = kind in _OR_LIMIT_KINDS
+        lim = {"kind": kind, "resets_at": problem.get("resets_at") if is_limit else None,
+               "label": "connection problem" if unreachable else _OR_LIMIT_LABEL.get(kind, "request error"),
+               "no_mark": not is_limit}
+        if _failover.claim_limit(lim):
+            handed_off = True
+        else:
+            note = f"{chr(10) * 2 if shown[0] else ''}{reason}."
+            send_sse("token", note)
+            final_text = note.strip()
+    elif not final_text.strip():
+        note = "The free OpenRouter model finished without an answer. Work is incomplete."
+        send_sse("token", ("\n\n" if shown[0] else "") + note)
+        final_text = ""
+
+    if problem is None and final_text.strip():
+        # Save what the Captain saw, every round of it, tagged so later turns
+        # quote it as an unverified backup reply rather than Data's own words.
+        conversation_history.append({"role": "user", "content": message})
+        conversation_history.append({"role": "assistant", "content": shown[0].strip(),
+                                     "source": "openrouter"})
+        if len(conversation_history) > MAX_HISTORY:
+            del conversation_history[:-MAX_HISTORY]
+        _save_history(conversation_history)
+        _session_turns += 1
+
+    log.info(f"[OPENROUTER] done models={answered_by} problem={problem and problem.get('kind')} "
+             f"handed_off={handed_off} in={in_tok} out={out_tok}")
+    usage_meta = _empty_usage_meta(pid)
+    usage_meta.update({
+        "input_tokens": in_tok, "output_tokens": out_tok,
+        "models": [{"model": answered_by[-1] if answered_by else router_model,
+                    "input_tokens": in_tok, "output_tokens": out_tok,
+                    "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0}],
+    })
+    _log_usage(usage_meta, message)
+    send_sse("meta", json.dumps(usage_meta))
+    send_sse("done", "")
+
+
 def _provider_runner(provider_id: str):
     """Return the streaming runner function for a provider id."""
     # Dynamically-pulled local models register as "ollama:<model>" providers
@@ -10786,6 +11473,7 @@ def _provider_runner(provider_id: str):
         "codex-mini":        ask_codex_cli_stream,  # same runner; legacy id for fast tier
         "gemini":            ask_gemini_cli_stream,
         "grok":              ask_grok_cli_stream,
+        "openrouter":        ask_openrouter_stream,  # free backup, read-only
         "ollama":            ask_ollama_stream,
         "ollama-small":      ask_ollama_stream,     # same runner; model read from PROVIDERS[active]['model']
     }.get(provider_id, ask_hermes_cli_stream)
@@ -13953,12 +14641,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"content": content})
 
         elif path == "/open":
-            target = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('path', [None])[0]
-            if target and Path(target).exists():
-                os.startfile(target)
-                self._json({"opened": target})
-            else:
-                self._json({"error": "path not found"}, 404)
+            # POST only: a GET can be fired by an <img> or a link in a model's
+            # reply, and this launches whatever the path points at.
+            self._json({"error": "use POST /open with a JSON body {\"path\": ...}"}, 405)
 
         elif path.startswith("/offline/"):
             import offline_archive
@@ -14366,6 +15051,20 @@ class Handler(BaseHTTPRequestHandler):
 
         # Auth gate (same as do_GET). Static files are GET-only so no carve-out needed.
         if not self._check_auth():
+            return
+
+        # ── /open: launch a file or folder the Captain clicked. POST only, so
+        # an image or link inside a model reply can never trigger it.
+        if path == "/open":
+            try:
+                target = (json.loads(body or b"{}") or {}).get("path")
+            except Exception:
+                target = None
+            if target and Path(target).exists():
+                os.startfile(target)
+                self._json({"opened": target})
+            else:
+                self._json({"error": "path not found"}, 404)
             return
 
         # ── /open-external: outside links go to the default browser ──

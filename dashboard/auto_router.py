@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Iterable, Optional
 
-ROUTER_VERSION = "1.3.0"
+ROUTER_VERSION = "1.4.0"
 BUILTIN_CATALOG_VERSION = "builtin-2026-11-29"
 
 # ── Tiers ────────────────────────────────────────────────────────────────────
@@ -700,6 +700,10 @@ BUILTIN_TIERS = {
     # Gemini Hydrogen on Antigravity's free tier. Rated Standard, and only ever
     # used by Auto as a free backup (see the backup pass in select()).
     "gemini": MID,
+    # OpenRouter's free router (openrouter/free): a random free model that can
+    # call tools. Rated Standard, used only as a read-only free backup after
+    # Gemini and before the local model.
+    "openrouter": MID,
     "ollama": LIGHT, "ollama-small": LIGHT,
 }
 
@@ -767,7 +771,8 @@ COPY = {
     "fallback_default":  ("your home model", "No model at the right level was available, so your home model answered."),
 }
 
-FAMILY_LABELS = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "ollama": "Your local model"}
+FAMILY_LABELS = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "openrouter": "OpenRouter",
+                 "ollama": "Your local model"}
 
 
 def reason_copy(code: str, family: str = "") -> tuple:
@@ -1410,9 +1415,9 @@ def _usable(c: dict, d: Decision, settings: dict) -> tuple:
 
 # ── Free backups ────────────────────────────────────────────────────────────
 # When no subscription model can take a turn (usage limits, signed out, not
-# installed), Auto hands it to a free model instead of stopping: a free cloud
-# tier first (candidates marked "reserve", such as Gemini Hydrogen), then a
-# model on this computer. Free backups are never used while a subscription
+# installed), Auto hands it to a free model instead of stopping: free cloud
+# tiers first (candidates marked "reserve": Gemini Hydrogen, then OpenRouter's
+# free models), then a model on this computer. Free backups are never used while a subscription
 # model can answer, and never for a task they cannot do: a read-only model
 # never takes a task that changes something.
 _DOING = frozenset({"action", "code_change", "release"})

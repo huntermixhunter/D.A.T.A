@@ -211,7 +211,7 @@
         ${toggle('auto_effort', s.auto_effort !== false, 'Pick the effort level for each request',
           'Only when Effort is set to Auto: quick requests think briefly, hard or risky ones think longer. An effort level you choose yourself always wins.')}
         ${toggle('free_fallback', s.free_fallback !== false, 'Use free backups when your subscriptions run out',
-          'When every subscription model is at its usage limit, a free model answers instead of stopping: a free cloud tier such as Gemini first, then the model on this computer. Free backups never spend paid credits, and the model on this computer never changes anything.')}
+          'When every subscription model is at its usage limit, a free model answers instead of stopping: the free Gemini tier first, then free OpenRouter models, then the model on this computer. Free backups never spend paid credits. OpenRouter and the model on this computer only read and answer; they never change anything.')}
         ${toggle('allow_step_down_on_limit', s.allow_step_down_on_limit,
           'Allow a weaker model when usage limits are hit')}
         ${toggle('show_model_names', s.show_model_names, 'Show model names on badges')}
