@@ -1,17 +1,23 @@
 """Tests for DATA's Gemini brain on Google's Antigravity CLI (`agy`):
 
   * agy_cli          model-list parsing, the Hydrogen-only pick, effort
-                     slugs, the money guards (billing env, saved API-key
-                     settings, per-run AI-credit override), argv, and the
-                     stream-json parser against the documented event samples.
+                     slugs, the init-model check, the money guards (billing
+                     env, saved API-key settings read the forgiving way and
+                     failing closed, per-run AI-credit override), argv, and
+                     the stream-json parser against the documented samples.
   * cli_console      `agy` / `antigravity` aliases, status, the official
-                     Google installer, logged-out detection.
+                     Google installer, logged-out detection, the sign-in
+                     terminal (credit override, Windows quoting, POSIX env).
   * bridge_server    the proven-state sign-in record, the Hydrogen refresh,
-                     the effort dial, and ask_gemini_cli_stream end to end
-                     against a fake agy: a normal reply, a sign-in prompt
-                     mid-turn (stopped at once, no history), a quota error
-                     (handed to failover), and the refusal paths that never
-                     spawn anything.
+                     the effort dial, the login watcher, the POSIX
+                     process-group kill, and ask_gemini_cli_stream end to end
+                     against a fake agy that, like the real one, prints init
+                     before it reads stdin: a normal reply, a sign-in prompt
+                     (stopped at once, prompt never sent, no history), a
+                     non-Hydrogen model (stopped before the prompt), the
+                     watchdog (no start, idle, hard cap), a partial reply
+                     then an error, a quota error (handed to failover), and
+                     the refusal paths that never spawn anything.
 
 Standard library only, like the rest of the suite:
 
@@ -19,13 +25,17 @@ Standard library only, like the rest of the suite:
     python -m unittest tests.test_agy_cli -v
 """
 
+import contextlib
 import importlib.util
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -165,6 +175,20 @@ class Models(unittest.TestCase):
         self.assertEqual(agy.with_effort(base, "low", []), "gemini-4-hydrogen-low")      # no list yet
         self.assertEqual(agy.with_effort("gemini-4-neon-high", "low", listed), "gemini-4-neon-high")
 
+    def test_max_is_not_a_hydrogen_level(self):
+        self.assertFalse(agy.is_hydrogen("gemini-4-hydrogen-max"))
+        self.assertEqual(agy.pick_hydrogen(["gemini-4-hydrogen-max"]), "")
+        self.assertEqual(agy.pick_hydrogen(["gemini-4-hydrogen-max", "gemini-4-hydrogen-low"]),
+                         "gemini-4-hydrogen-low")
+
+    def test_init_model_check(self):
+        for ok in ("gemini-4-hydrogen-high", "GEMINI-4-HYDROGEN-LOW", "gemini-4.1-hydrogen-xhigh",
+                   "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen", ""):
+            self.assertEqual(agy.model_problem(ok), "", ok)
+        for bad in ("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-pro-orchestrator-neon",
+                    "Gemini 4 Neon (High)", "gemini-4-hydrogen-max", "claude-opus-4-6-thinking"):
+            self.assertIn("instead of Gemini Hydrogen", agy.model_problem(bad), bad)
+
     def test_label(self):
         self.assertEqual(agy.label("gemini-4-hydrogen-xhigh"), "Gemini 4 Hydrogen")
         self.assertEqual(agy.label("gemini-4.5-hydrogen-low"), "Gemini 4.5 Hydrogen")
@@ -238,7 +262,13 @@ class MoneyGuards(unittest.TestCase):
         self.assertEqual(agy.settings_problem(self.path), "")       # no file
         self._write({"useG1Credits": True, "agentMode": "auto"})    # overridden per run
         self.assertEqual(agy.settings_problem(self.path), "")
-        self._write("{ not json")
+        self._write("")                                             # empty file
+        self.assertEqual(agy.settings_problem(self.path), "")
+        self._write({"modelProvider": "google", "apiKey": ""})      # free path, blank key
+        self.assertEqual(agy.settings_problem(self.path), "")
+        # Hand-edited JSONC: a URL's // is not a comment, so this still parses.
+        self._write('// my settings\n{"docs": "https://antigravity.google/x//y", /* c */\n'
+                    ' "agentMode": "auto",\n}\n')
         self.assertEqual(agy.settings_problem(self.path), "")
 
     def test_api_key_mode_is_refused(self):
@@ -246,6 +276,33 @@ class MoneyGuards(unittest.TestCase):
         self.assertIn("API key", agy.settings_problem(self.path))
         self._write({"mcp": {"server": {"apiKey": "abc123"}}})
         self.assertIn("API key", agy.settings_problem(self.path))
+
+    def test_forgiving_formats_still_catch_api_key_mode(self):
+        # A byte-order mark (what PowerShell 5.1 writes), comments and a
+        # trailing comma must not hide the paid setting.
+        self.path.write_bytes(b'\xef\xbb\xbf{"modelProvider": "gemini"}')
+        self.assertIn("API key", agy.settings_problem(self.path))
+        for text in ('{\n  // switched to my key\n  "modelProvider": "gemini"\n}',
+                     '{ /* note */ "modelProvider": "gemini" }',
+                     '{"modelProvider": "gemini",}',
+                     '{"note": "/* not a comment */", "modelProvider": "gemini"}',
+                     '{"mcp": {"apiKey": "abc123",},}'):
+            self._write(text)
+            self.assertIn("API key", agy.settings_problem(self.path), text)
+
+    def test_unparseable_settings_fail_closed(self):
+        self._write("{ not json")
+        self.assertIn("could not be read", agy.settings_problem(self.path))
+        # Broken JSON that still shows a paid setting is named for what it is.
+        self._write('{"modelProvider": "gemini" "oops"')
+        self.assertIn('bill a "gemini" API key', agy.settings_problem(self.path))
+        self._write('{"geminiApiKey": "AIza123" ]]')
+        self.assertIn("API key saved", agy.settings_problem(self.path))
+        self.path.write_bytes(b"x" * 1_000_001)
+        self.assertIn("could not be read", agy.settings_problem(self.path))
+        self.path.unlink()
+        self.path.mkdir()                                           # not a file
+        self.assertIn("could not be read", agy.settings_problem(self.path))
 
     def test_argv(self):
         argv = agy.build_argv("agy.exe", "gemini-4-hydrogen-high")
@@ -256,11 +313,25 @@ class MoneyGuards(unittest.TestCase):
             i = argv.index(pair[0])
             self.assertEqual(argv[i + 1], pair[1])
         settings = json.loads(argv[argv.index("--settings") + 1])
-        self.assertIs(settings["useG1Credits"], False)
+        self.assertEqual(settings, {"useG1Credits": False})        # no deny rules on full turns
         self.assertIn("--disable-slash-commands", argv)
         self.assertIn("--dangerously-skip-permissions", argv)
-        self.assertNotIn("--dangerously-skip-permissions",
-                         agy.build_argv("agy.exe", "gemini-4-hydrogen-high", read_only=True))
+
+    def test_read_only_argv_denies_writes_and_commands(self):
+        # Headless agy auto-approves workspace edits and safe commands, so a
+        # read-only turn needs explicit deny rules. These exact strings were
+        # proven live on v1.5.20 (2026-11-29): with them a write_to_file and a
+        # run_command were both refused ("matches a user-configured deny
+        # rule") and no file appeared; without them the same write succeeded.
+        # agy ignores a rule it cannot parse, so changing one needs a new
+        # live check.
+        argv = agy.build_argv("agy.exe", "gemini-4-hydrogen-high", read_only=True)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertIs(settings["useG1Credits"], False)
+        self.assertEqual(settings["permissions"]["deny"],
+                         ["command(*)", "write_file(*)", "execute_url(*)", "mcp(*)"])
+        self.assertNotIn("allow", settings["permissions"])
 
     def test_user_message_is_one_json_line(self):
         line = agy.user_message('line one\nline "two"')
@@ -293,6 +364,7 @@ class Stream(unittest.TestCase):
         self.assertEqual(p.final_text(), "apple\n")
         self.assertIn(("tool", "run_command"), actions)
         self.assertIn(("thinking", "Running run_command: echo hello_headless_demo"), actions)
+        self.assertEqual(actions[0], ("init", "gemini-4-hydrogen-high"))
         self.assertEqual(actions[-1], ("result", ""))
         self.assertEqual(p.status, "SUCCESS")
         self.assertEqual(p.conversation_id, CID)
@@ -378,6 +450,39 @@ class Console(unittest.TestCase):
         self.assertNotIn("GEMINI_API_KEY", env)
         self.assertNotIn("AGY_ADC_AUTH", env)
 
+    def test_alias_where_a_family_name_goes(self):
+        self.assertEqual(cc.parse_command("install antigravity")["family"], "gemini")
+        self.assertEqual(cc.parse_command("Antigravity status")["args"], ["models"])
+        self.assertEqual(cc.parse_command("AGY --version")["args"], ["--version"])
+
+    def test_sign_in_terminal_never_uses_ai_credits(self):
+        spec = cc.parse_command("gemini login")
+        argv, err = cc.build_argv(spec, lambda pid: "C:/x/agy.exe")
+        self.assertEqual(err, "")
+        self.assertEqual(argv, ["C:/x/agy.exe", "--settings", agy.RUN_SETTINGS])
+        self.assertIs(json.loads(argv[2])["useG1Credits"], False)
+
+    def test_windows_terminal_line_survives_spaces_and_json(self):
+        line = cc.windows_terminal_cmdline([r"C:\Users\Jo Smith\agy.exe", "--settings",
+                                            agy.RUN_SETTINGS])
+        self.assertEqual(line, r'cmd.exe /s /k ""C:\Users\Jo Smith\agy.exe" --settings '
+                               r'{\"useG1Credits\":false}"')
+        if os.name == "nt":
+            with mock.patch.object(cc.subprocess, "Popen") as popen:
+                ok, _ = cc.open_terminal(["C:/x/agy.exe", "--settings", agy.RUN_SETTINGS], "gemini")
+            self.assertTrue(ok)
+            self.assertTrue(popen.call_args.args[0].startswith('cmd.exe /s /k "'))
+            self.assertNotIn("GEMINI_API_KEY", popen.call_args.kwargs["env"])
+
+    def test_posix_terminal_unsets_billing_keys(self):
+        argv = cc.posix_terminal_argv(["agy", "--settings", agy.RUN_SETTINGS])
+        self.assertEqual(argv[0], "env")
+        self.assertEqual(argv[-3:], ["agy", "--settings", agy.RUN_SETTINGS])
+        unset = {argv[i + 1] for i, a in enumerate(argv[:-3]) if a == "-u"}
+        for key in ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH",
+                    "ANTHROPIC_API_KEY"):
+            self.assertIn(key, unset)
+
 
 # ═════════════════════════════════════════════════════════════════════════
 # bridge_server wiring
@@ -459,26 +564,195 @@ class BridgeState(BridgeBase):
              mock.patch.object(bs, "_current_effort", return_value=""):
             self.assertEqual(bs._agy_turn_model(), agy.DEFAULT_MODEL)
 
+    def test_concurrent_records_do_not_collide(self):
+        def record(i):
+            for j in range(25):
+                bs._agy_record_session(bool((i + j) % 2), "test")
+        with mock.patch.object(bs.log, "warning") as warn:
+            threads = [threading.Thread(target=record, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        warn.assert_not_called()
+        self.assertIn("signed_in", json.loads(self.state.read_text(encoding="utf-8")))
+        self.assertEqual(list(self.dir.glob("*.tmp")), [])
+
+    def test_login_watcher_unlocks_the_brain_once_signed_in(self):
+        bs._PENDING_CLI_AUTH = "gemini"
+        with mock.patch.object(bs, "_agy_probe_and_record", side_effect=[False, None, True]) as probe, \
+             mock.patch.object(bs, "_bust_auth_cache") as bust, \
+             mock.patch.object(bs, "ACTIVE_PROVIDER", "gemini"):
+            bs._agy_watch_sign_in(limit_s=10, every_s=0.05)
+            bs._agy_watch_sign_in(limit_s=10, every_s=0.05)   # already watching: no second thread
+            deadline = time.time() + 10
+            while bs._agy_watch_lock.locked() and time.time() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(probe.call_count, 3)
+        bust.assert_called_once()
+        self.assertEqual(bs._PENDING_CLI_AUTH, "")
+
+    def test_login_watcher_gives_up_quietly(self):
+        bs._PENDING_CLI_AUTH = "gemini"
+        with mock.patch.object(bs, "_agy_probe_and_record", return_value=False), \
+             mock.patch.object(bs, "_bust_auth_cache") as bust:
+            bs._agy_watch_sign_in(limit_s=0.2, every_s=0.05)
+            deadline = time.time() + 10
+            while bs._agy_watch_lock.locked() and time.time() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(bs._agy_watch_lock.locked())
+        bust.assert_not_called()
+        self.assertEqual(bs._PENDING_CLI_AUTH, "gemini")
+
+    def test_console_status_asks_agy_itself(self):
+        with mock.patch.object(bs, "_provider_executable", return_value="C:/x/agy.exe"), \
+             mock.patch.object(bs, "_bust_auth_cache"), \
+             mock.patch.object(bs, "_agy_probe_and_record", return_value=True) as probe:
+            self.assertTrue(bs._cli_logged_in("gemini"))
+            probe.assert_called_once_with("console")
+            with mock.patch.object(bs._agy, "settings_problem", return_value="API key saved"):
+                self.assertFalse(bs._cli_logged_in("gemini"))
+            probe.return_value = False
+            self.assertFalse(bs._cli_logged_in("gemini"))
+            probe.return_value = None          # unknown (offline): the recorded state decides
+            with mock.patch.object(bs, "_provider_authenticated", return_value=True) as fallback:
+                self.assertTrue(bs._cli_logged_in("gemini"))
+            fallback.assert_called_once_with("gemini")
+
+    def test_refresh_pass_gemini_slot(self):
+        class _Store(dict):
+            def set(self, key, value):
+                self[key] = value
+        store, errors = _Store(), {"gemini": "old error"}
+        listing = ([s for s, _ in agy.parse_models(MODELS_REAL)], True, "")
+        with mock.patch.object(bs, "_MODEL_REFRESH", store), \
+             mock.patch.object(bs, "_provider_executable", return_value="C:/x/agy.exe"), \
+             mock.patch.object(bs._agy, "list_models", return_value=listing) as lm:
+            bs.PROVIDERS["gemini"]["model"] = "gemini-4-hydrogen-low"
+            self.assertEqual(bs._refresh_gemini_slot(True, errors),
+                             "gemini: gemini-4-hydrogen-low -> gemini-4-hydrogen-high")
+            self.assertNotIn("gemini", errors)
+            self.assertIn("gemini-4-hydrogen-high", store["gemini"]["models"])
+            self.assertTrue(bs._agy_session_state()["signed_in"])
+            # Signed out: the error is kept, the record flips, the slot stays put.
+            lm.return_value = ([], False, "Please sign in")
+            self.assertEqual(bs._refresh_gemini_slot(True, errors), "")
+            self.assertEqual(errors["gemini"], "Please sign in")
+            self.assertFalse(bs._agy_session_state()["signed_in"])
+            # An offline pass spawns nothing.
+            lm.reset_mock()
+            bs._refresh_gemini_slot(False, errors)
+            lm.assert_not_called()
+
+
+class KillPath(unittest.TestCase):
+    """The POSIX process-tree kill, driven with mocks so it runs on Windows
+    too. The bridge must never killpg its own process group."""
+
+    def _posix(self, stack, pgid, own):
+        stack.enter_context(mock.patch.object(bs.os, "getpgid", create=True, return_value=pgid))
+        stack.enter_context(mock.patch.object(bs.os, "getpgrp", create=True, return_value=own))
+        stack.enter_context(mock.patch.object(signal, "SIGKILL", 9, create=True))
+        return stack.enter_context(mock.patch.object(bs.os, "killpg", create=True))
+
+    def test_child_in_its_own_session_gets_killpg(self):
+        proc = mock.Mock(pid=4321)
+        with contextlib.ExitStack() as stack:
+            killpg = self._posix(stack, pgid=4321, own=100)
+            bs._kill_posix_tree(proc, 4321)
+        killpg.assert_called_once_with(4321, 9)
+        proc.kill.assert_not_called()
+
+    def test_child_sharing_the_bridge_group_is_killed_without_killpg(self):
+        proc, grandchild = mock.Mock(pid=4321), mock.Mock()
+        fake_psutil = mock.Mock()
+        fake_psutil.Process.return_value.children.return_value = [grandchild]
+        with contextlib.ExitStack() as stack:
+            killpg = self._posix(stack, pgid=100, own=100)
+            stack.enter_context(mock.patch.object(bs, "psutil", fake_psutil))
+            bs._kill_posix_tree(proc, 4321)
+        killpg.assert_not_called()
+        fake_psutil.Process.assert_called_once_with(4321)
+        fake_psutil.Process.return_value.children.assert_called_once_with(recursive=True)
+        grandchild.kill.assert_called_once()
+        proc.kill.assert_called_once()
+
+    def test_shared_group_without_psutil_still_kills_the_child(self):
+        proc = mock.Mock(pid=4321)
+        with contextlib.ExitStack() as stack:
+            killpg = self._posix(stack, pgid=100, own=100)
+            stack.enter_context(mock.patch.object(bs, "psutil", None))
+            bs._kill_posix_tree(proc, 4321)
+        killpg.assert_not_called()
+        proc.kill.assert_called_once()
+
+    def test_spawn_kwargs(self):
+        self.assertEqual(bs._cli_spawn_kwargs(posix=True), {"start_new_session": True})
+        win = bs._cli_spawn_kwargs(posix=False)
+        self.assertIn("creationflags", win)
+        self.assertNotIn("start_new_session", win)
+
+    def test_every_chat_runner_spawns_in_its_own_session(self):
+        src = (_DASH / "bridge_server.py").read_text(encoding="utf-8")
+        calls = re.findall(r"proc = subprocess\.Popen\((.*?)\)\s*\n\s*_register_active_proc\(proc\)",
+                           src, re.S)
+        self.assertGreaterEqual(len(calls), 4)       # claude, codex, gemini, grok
+        for call in calls:
+            self.assertIn("**_cli_spawn_kwargs()", call)
+
 
 # ── Fake agy for the runner tests ────────────────────────────────────────────
 _FAKE_AGY = textwrap.dedent(r'''
     import json, sys, time
-    mode = sys.argv[1]
+    mode, prompt_out, events = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
     if mode == "auth":
+        # Signed out: agy asks for a sign-in, then reads stdin for a pasted
+        # code. Whatever arrives there is recorded, so a test can prove the
+        # prompt was never offered up as a sign-in code.
         sys.stderr.write(__AUTH__)
         sys.stderr.flush()
+        code = sys.stdin.readline()
+        if code:
+            with open(prompt_out, "w", encoding="utf-8") as fh:
+                fh.write("CODE:" + code)
         time.sleep(60)
         sys.exit(1)
+    if mode == "noinit":
+        time.sleep(60)
+        sys.exit(1)
+    if mode == "noisy":
+        sys.stderr.write("429 Too Many Requests (retrying)\n" + "log line\n" * 10)
+        sys.stderr.flush()
+    # Like agy v1.5.20: the init event goes out before stdin is read.
+    for ev in events:
+        if ev.get("event") == "init":
+            print(json.dumps(ev), flush=True)
     line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
     msg = json.loads(line)
     assert msg["event"] == "user", msg
-    with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    with open(prompt_out, "w", encoding="utf-8") as fh:
         fh.write(msg["message"]["content"])
-    events = json.loads(sys.argv[3])
     for ev in events:
-        print(json.dumps(ev), flush=True)
+        if ev.get("event") != "init":
+            print(json.dumps(ev), flush=True)
+    if mode == "hang":
+        time.sleep(60)    # no result: stuck, say, on a tool approval read from stdin
+    elif mode == "chatty":
+        for _ in range(600):
+            print(json.dumps({"event": "step_update", "step_update": {
+                "step_index": 3, "state": "ACTIVE", "step_type": "agent_response",
+                "text_delta": "."}}), flush=True)
+            time.sleep(0.1)
     sys.stdin.read()      # a real agy session ends when stdin closes
 ''').replace("__AUTH__", repr(SIGNED_OUT_TURN))
+
+EV_INIT_NEON = json.loads(json.dumps(EV_INIT))
+EV_INIT_NEON["init"]["model"] = "gemini-4-neon-high"
+EV_QUOTA = {"event": "result", "result": {"status": "ERROR", "response": "",
+                                          "error": "You have exhausted your weekly quota.",
+                                          "usage": {}}}
 
 
 class Runner(BridgeBase):
@@ -490,16 +764,27 @@ class Runner(BridgeBase):
         self.argv_seen = []
 
     def _run(self, mode="ok", events=(EV_INIT, EV_ACTIVE, EV_DONE, EV_TOOL, EV_RESULT),
-             claim_limit=False):
+             claim_limit=False, read_only=False, **limits):
         real_popen = bs.subprocess.Popen
         test = self
+        test.popen_kw = {}
 
         def fake_popen(argv, *a, **kw):
             test.argv_seen.append(list(argv))
+            test.popen_kw = dict(kw)
             return real_popen([sys.executable, str(test.fake), mode, str(test.prompt_out),
                                json.dumps(list(events))], *a, **kw)
 
         events_out, history = [], []
+        with contextlib.ExitStack() as stack:
+            for name, value in limits.items():       # e.g. _AGY_IDLE_TIMEOUT_S=1.0
+                stack.enter_context(mock.patch.object(bs, name, value))
+            if limits:
+                stack.enter_context(mock.patch.object(bs, "_AGY_WATCH_TICK_S", 0.05))
+            stack.enter_context(mock.patch.object(bs, "_turn_read_only", return_value=read_only))
+            return self._run_inner(fake_popen, events_out, history, claim_limit)
+
+    def _run_inner(self, fake_popen, events_out, history, claim_limit):
         with mock.patch.object(bs, "_provider_executable", return_value="C:/fake/agy.exe"), \
              mock.patch.object(bs, "_current_provider_id", return_value="gemini"), \
              mock.patch.object(bs, "_current_effort", return_value=""), \
@@ -541,11 +826,16 @@ class Runner(BridgeBase):
         self.assertIn("--dangerously-skip-permissions", argv)
         self.assertIs(json.loads(argv[argv.index("--settings") + 1])["useG1Credits"], False)
         self.assertTrue(json.loads(self.state.read_text(encoding="utf-8"))["signed_in"])
+        for key, value in bs._cli_spawn_kwargs().items():   # own session on POSIX
+            self.assertEqual(self.popen_kw.get(key), value)
 
-    def test_sign_in_prompt_mid_turn_is_stopped_at_once(self):
+    def test_sign_in_prompt_is_stopped_and_the_prompt_never_sent(self):
         bs._agy_record_session(True, "test")
         events, history = self._run(mode="auth")
         self.assertLess(self.elapsed, 20)          # not the CLI's 60 s wait
+        # The prompt waits for init, which a signed-out agy never sends, so
+        # nothing reached the stdin agy reads its sign-in code from.
+        self.assertFalse(self.prompt_out.exists())
         tokens = "".join(v for k, v in events if k == "token")
         self.assertIn("isn't signed in", tokens)
         self.assertIn("gemini login", tokens)
@@ -557,15 +847,88 @@ class Runner(BridgeBase):
         self.assertFalse(json.loads(self.state.read_text(encoding="utf-8"))["signed_in"])
         self.assertEqual(bs._PENDING_CLI_AUTH, "gemini")
 
+    def test_non_hydrogen_model_is_stopped_before_the_prompt(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(events=(EV_INIT_NEON, EV_ACTIVE, EV_RESULT))
+        self.assertLess(self.elapsed, 20)
+        self.assertFalse(self.prompt_out.exists())
+        tokens = "".join(v for k, v in events if k == "token")
+        self.assertIn("started on gemini-4-neon-high instead of Gemini Hydrogen", tokens)
+        self.assertNotIn("apple", tokens)
+        self.assertEqual(history, [])
+        meta = json.loads([v for k, v in events if k == "meta"][-1])
+        self.assertEqual(meta["models"][0]["model"], "gemini-4-neon-high")
+        self.assertEqual((meta["input_tokens"], meta["output_tokens"]), (0, 0))
+
+    def test_usage_records_the_model_agy_reports(self):
+        bs._agy_record_session(True, "test")
+        low = json.loads(json.dumps(EV_INIT))
+        low["init"]["model"] = "gemini-4-hydrogen-low"
+        events, _ = self._run(events=(low, EV_ACTIVE, EV_DONE, EV_RESULT))
+        meta = json.loads([v for k, v in events if k == "meta"][-1])
+        self.assertEqual(meta["models"][0]["model"], "gemini-4-hydrogen-low")
+
+    def test_watchdog_stops_a_cli_that_never_starts(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(mode="noinit", _AGY_START_TIMEOUT_S=1.0)
+        self.assertLess(self.elapsed, 20)
+        self.assertIn("did not start within 1 second,", "".join(v for k, v in events if k == "token"))
+        self.assertFalse(self.prompt_out.exists())
+        self.assertEqual(history, [])
+        self.assertEqual(events[-1], ("done", ""))
+
+    def test_watchdog_stops_a_read_only_turn_that_goes_quiet(self):
+        # A session that streams part of a reply and then never sends its
+        # result (waiting on stdin for input that never comes) is ended by the
+        # idle limit. Read-only turns carry the deny rules.
+        bs._agy_record_session(True, "test")
+        events, history = self._run(mode="hang", events=(EV_INIT, EV_ACTIVE), read_only=True,
+                                    _AGY_IDLE_TIMEOUT_S=1.0)
+        argv = self.argv_seen[0]
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertIn("command(*)", json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"])
+        self.assertLess(self.elapsed, 20)
+        tokens = "".join(v for k, v in events if k == "token")
+        self.assertTrue(tokens.startswith("apple\n\n("), tokens)
+        self.assertIn("went quiet", tokens)
+        self.assertEqual(history, [])
+        self.assertNotIn("Aborted", tokens)
+
+    def test_watchdog_hard_cap(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(mode="chatty", events=(EV_INIT, EV_ACTIVE),
+                                    _AGY_IDLE_TIMEOUT_S=1.0, _AGY_HARD_CAP_S=1.5)
+        self.assertLess(self.elapsed, 20)
+        tokens = "".join(v for k, v in events if k == "token")
+        self.assertIn("ran past DATA's limit", tokens)
+        self.assertNotIn("went quiet", tokens)
+        self.assertEqual(history, [])
+
+    def test_partial_reply_then_error_is_explained(self):
+        bs._agy_record_session(True, "test")
+        events, history = self._run(events=(EV_INIT, EV_ACTIVE, EV_QUOTA))
+        tokens = "".join(v for k, v in events if k == "token")
+        self.assertEqual(tokens, "apple\n\n(Antigravity stopped: You have exhausted your weekly quota.)")
+        self.limit.assert_not_called()            # a reply streamed, so no handoff
+        self.assertEqual(history, [])
+        self.assertEqual(events[-1], ("done", ""))
+
     def test_quota_error_hands_off_without_history(self):
         bs._agy_record_session(True, "test")
-        err = {"event": "result", "result": {"status": "ERROR", "response": "",
-                                             "error": "You have exhausted your weekly quota.",
-                                             "usage": {}}}
-        events, history = self._run(events=(EV_INIT, err), claim_limit=True)
+        events, history = self._run(events=(EV_INIT, EV_QUOTA), claim_limit=True)
         self.assertIn("exhausted your weekly quota", self.limit.call_args.args[0])
         self.assertEqual(history, [])
         self.assertEqual(events[-1], ("done", ""))
+
+    def test_quota_match_ignores_old_stderr(self):
+        bs._agy_record_session(True, "test")
+        bad = {"event": "result", "result": {"status": "ERROR", "response": "",
+                                             "error": "invalid model selection", "usage": {}}}
+        events, _ = self._run(mode="noisy", events=(EV_INIT, bad))
+        matched = self.limit.call_args.args[0]
+        self.assertIn("invalid model selection", matched)
+        self.assertNotIn("429", matched)          # ten lines back: not this turn's error
+        self.assertIn("invalid model selection", "".join(v for k, v in events if k == "token"))
 
     def test_saved_api_key_refuses_without_spawning(self):
         bs._agy_record_session(True, "test")

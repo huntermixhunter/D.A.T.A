@@ -21,7 +21,7 @@ recall_index.db
 model_refresh_state.json
 model_refresh_state.json.tmp
 agy_session.json
-agy_session.json.tmp
+agy_session.json.*tmp
 model_catalog_cache.json
 model_catalog_cache.json.tmp
 dashboard/preview_7799.log

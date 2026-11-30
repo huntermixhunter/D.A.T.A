@@ -202,8 +202,12 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
     if not toks:
         return None
     toks = [t.lower() for t in toks]
-    # The Gemini brain's CLI is Antigravity; accept its own names too.
-    toks = ["gemini" if t in ("agy", "antigravity") else t for t in toks]
+    # The Gemini brain's CLI is Antigravity; accept its own names too, where a
+    # family name goes: the first word, or the target of `install`.
+    aliases = {"agy": "gemini", "antigravity": "gemini"}
+    toks[0] = aliases.get(toks[0], toks[0])
+    if toks[0] == "install" and len(toks) == 2:
+        toks[1] = aliases.get(toks[1], toks[1])
     head, rest = toks[0], toks[1:]
 
     if head in ("help", "?", "commands") and not rest:
@@ -283,10 +287,13 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
         # to Google sign-in. It has no headless login subcommand, so every
         # sign-in route opens a terminal (sign-out is `/logout` inside it).
         # `agy models` needs a session, which makes it the status check, and
-        # listing models is free.
+        # listing models is free. The terminal gets the same per-run
+        # "never use AI credits" override as chat turns, in case the Captain
+        # chats in that window after signing in.
         if joined in ("", "login", "/login", "auth", "/auth", "terminal", "open", "interactive",
                       "logout", "/logout"):
-            return _spec("cli", fam, [], mode="terminal", action="login", label="agy")
+            return _spec("cli", fam, ["--settings", agy_cli.RUN_SETTINGS], mode="terminal",
+                         action="login", label="agy")
         if joined in ("status", "/status", "whoami", "models"):
             return _spec("cli", fam, ["models"], action="status", label="agy models")
         if joined in ("--version", "-v", "version"):
@@ -368,13 +375,16 @@ def build_argv(spec: dict, resolve_exe: Callable[[str], str]) -> tuple[list, str
     return [], "Nothing to run."
 
 
+# API keys and Google billing variables kept away from every console child.
+STRIPPED_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
+                *agy_cli.BILLING_ENV)
+
+
 def child_env() -> dict:
     """Environment for console children. API keys are stripped so status/login
     reflect the buyer's SUBSCRIPTION sign-in, matching how the chat runs the
     CLIs. Colour is turned off so output is plain text."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
-                        *agy_cli.BILLING_ENV)}
+    env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV}
     env["NO_COLOR"] = "1"
     env["FORCE_COLOR"] = "0"
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --no-deprecation").strip()
@@ -576,6 +586,23 @@ class SessionRegistry:
 # Real terminal window (for TUI programs)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def windows_terminal_cmdline(argv: list) -> str:
+    """`cmd.exe /s /k "<argv>"` as one command line. /s makes cmd strip only
+    the outer pair of quotes, so a quoted exe path (a user name with a space)
+    and quoted arguments (agy's --settings JSON) both survive. Plain `/k` with
+    more than two quotes strips the first and last quote on the line and
+    breaks the command."""
+    return f'cmd.exe /s /k "{subprocess.list2cmdline(list(argv))}"'
+
+
+def posix_terminal_argv(argv: list) -> list:
+    """argv prefixed with `env -u KEY ...` for every key in STRIPPED_ENV."""
+    unset = []
+    for key in STRIPPED_ENV:
+        unset += ["-u", key]
+    return ["env", *unset, *argv]
+
+
 def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
     """Open a visible console window on THIS machine running argv. Returns
     (ok, message). argv must come from build_argv (allowlisted)."""
@@ -591,12 +618,15 @@ def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
         after = f"Finish signing in to {name} in the window that opened, then close it."
     try:
         if os.name == "nt":
-            subprocess.Popen(["cmd.exe", "/k", *argv], cwd=str(Path.home()),
+            subprocess.Popen(windows_terminal_cmdline(argv), cwd=str(Path.home()),
                              env=child_env(),
                              creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
             return True, after
+        # A terminal app starts its own shell with the login environment, not
+        # ours, so the keys child_env() drops are unset on the command itself.
+        posix_argv = posix_terminal_argv(argv)
         if sys.platform == "darwin":
-            cmd = " ".join(shlex.quote(a) for a in argv)
+            cmd = " ".join(shlex.quote(a) for a in posix_argv)
             script = cmd.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(["osascript",
                               "-e", f'tell application "Terminal" to do script "{script}"',
@@ -605,7 +635,8 @@ def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
         for term, pre in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]),
                           ("konsole", ["-e"]), ("xfce4-terminal", ["-x"]), ("xterm", ["-e"])):
             if shutil.which(term):
-                subprocess.Popen([term, *pre, *argv], cwd=str(Path.home()))
+                subprocess.Popen([term, *pre, *posix_argv], cwd=str(Path.home()),
+                                 env=child_env())
                 return True, after
         return False, ("No terminal app was found on this computer. Open a terminal yourself and run: "
                        + " ".join(shlex.quote(a) for a in argv))

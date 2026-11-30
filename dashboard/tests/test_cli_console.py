@@ -81,7 +81,9 @@ class ParseCommandTests(unittest.TestCase):
         for t in ("gemini", "gemini login", "gemini /auth"):
             s = self.p(t)
             self.assertEqual(s["mode"], "terminal", t)
-            self.assertEqual(s["args"], [], t)
+            # The sign-in window carries the same "never use AI credits"
+            # per-run override as chat turns.
+            self.assertEqual(s["args"], ["--settings", '{"useG1Credits":false}'], t)
         self.assertEqual(self.p("gemini --version")["mode"], "pipe")
 
     def test_slash_login_maps_to_pane_family(self):

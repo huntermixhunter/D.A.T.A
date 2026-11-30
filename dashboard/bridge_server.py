@@ -1806,22 +1806,33 @@ def _agy_session_state() -> dict:
         return {}
 
 
+_agy_session_lock = threading.Lock()
+
+
 def _agy_record_session(signed_in: bool, source: str) -> None:
     """Persist a proven sign-in state. Rewrites the file only when the state
     flips or the last write is over an hour old, so busy chats do not touch
     the disk every turn. A rewrite changes the file mtime, which busts the
-    cached auth probe (see _CLI_CRED_FILES)."""
-    prev = _agy_session_state()
-    now = int(time.time())
-    if prev.get("signed_in") == bool(signed_in) and now - int(prev.get("checked") or 0) < 3600:
-        return
-    try:
-        tmp = _AGY_SESSION_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"signed_in": bool(signed_in), "checked": now,
-                                   "source": source}), encoding="utf-8")
-        os.replace(tmp, _AGY_SESSION_FILE)
-    except OSError as e:
-        log.warning(f"[AGY] could not record sign-in state: {e}")
+    cached auth probe (see _CLI_CRED_FILES). The probe, a turn and the login
+    watcher can all record at once, so writes are serialised and each uses
+    its own temp file (a shared one can fail os.replace on Windows)."""
+    with _agy_session_lock:
+        prev = _agy_session_state()
+        now = int(time.time())
+        if prev.get("signed_in") == bool(signed_in) and now - int(prev.get("checked") or 0) < 3600:
+            return
+        tmp = _AGY_SESSION_FILE.with_name(
+            f"{_AGY_SESSION_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps({"signed_in": bool(signed_in), "checked": now,
+                                       "source": source}), encoding="utf-8")
+            os.replace(tmp, _AGY_SESSION_FILE)
+        except OSError as e:
+            log.warning(f"[AGY] could not record sign-in state: {e}")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     if prev.get("signed_in") != bool(signed_in):
         log.info(f"[AGY] sign-in state -> {'signed in' if signed_in else 'signed out'} ({source})")
 
@@ -2574,6 +2585,28 @@ def _model_refresh_summary() -> dict:
                         "ollama", "ollama-small") if pid in PROVIDERS}}
 
 
+def _refresh_gemini_slot(network: bool, errors: dict) -> str:
+    """Gemini (Antigravity) part of a refresh pass. The free model listing
+    doubles as the sign-in check, because agy keeps its session in the OS
+    keyring. Updates `errors` in place; returns a change line or ''."""
+    gm = _MODEL_REFRESH.get("gemini", {}) or {}
+    exe = _provider_executable("gemini") if network else ""
+    if exe:
+        slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
+        if signed_in is not None:
+            _agy_record_session(signed_in, "models")
+        if slugs:
+            gm = {"models": slugs, "checked": int(time.time())}
+            _MODEL_REFRESH.set("gemini", gm)
+            errors.pop("gemini", None)
+        else:
+            errors["gemini"] = err
+    before = PROVIDERS.get("gemini", {}).get("model", "")
+    _apply_gemini_models(gm.get("models") or [])
+    after = PROVIDERS.get("gemini", {}).get("model", "")
+    return f"gemini: {before} -> {after}" if after != before else ""
+
+
 def _run_model_refresh(network: bool) -> dict:
     """One refresh pass (see the block comment above). Never raises."""
     if not _model_refresh_lock.acquire(blocking=False):
@@ -2625,25 +2658,9 @@ def _run_model_refresh(network: bool) -> dict:
         if after and after != before:
             changes.append(f"grok: {before or '(CLI default)'} -> {after}")
 
-        # Gemini (Antigravity): the free model listing doubles as the sign-in
-        # check, because agy keeps its session in the OS keyring.
-        gm = _MODEL_REFRESH.get("gemini", {}) or {}
-        exe = _provider_executable("gemini") if network else ""
-        if exe:
-            slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
-            if signed_in is not None:
-                _agy_record_session(signed_in, "models")
-            if slugs:
-                gm = {"models": slugs, "checked": int(time.time())}
-                _MODEL_REFRESH.set("gemini", gm)
-                errors.pop("gemini", None)
-            else:
-                errors["gemini"] = err
-        before = PROVIDERS.get("gemini", {}).get("model", "")
-        _apply_gemini_models(gm.get("models") or [])
-        after = PROVIDERS.get("gemini", {}).get("model", "")
-        if after != before:
-            changes.append(f"gemini: {before} -> {after}")
+        gemini_change = _refresh_gemini_slot(network, errors)
+        if gemini_change:
+            changes.append(gemini_change)
 
         _refresh_connector_models()
         now = int(time.time())
@@ -9183,7 +9200,7 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=cli_env
+            cwd=_active_cwd(), env=cli_env, **_cli_spawn_kwargs()
         )
         _register_active_proc(proc)
         # Feed the prompt from a daemon thread, then close stdin so the CLI
@@ -9492,7 +9509,7 @@ def ask_codex_cli_stream(message: str, project_path: str, send_sse) -> None:
              *_codex_permission_args()],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=env,
+            cwd=_active_cwd(), env=env, **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
         # Drain diagnostics concurrently: a full stderr pipe blocks stdout too.
@@ -9718,6 +9735,37 @@ def _agy_watch_sign_in(limit_s: float = 600.0, every_s: float = 8.0) -> None:
     threading.Thread(target=_run, daemon=True, name="agy-login-watch").start()
 
 
+# Watchdog limits for one Antigravity turn, in seconds. stdin stays open until
+# the result event (closing it ends the agy session), so a session that never
+# sends one would hang the pane for good. agy runs tools itself and a long
+# shell command can keep the stream quiet for a while, so the idle limit is
+# generous; stderr output counts as activity too.
+_AGY_START_TIMEOUT_S = 60.0     # the init event must arrive within this
+_AGY_IDLE_TIMEOUT_S = 600.0     # no output at all for this long
+_AGY_HARD_CAP_S = 5400.0        # the whole turn
+_AGY_WATCH_TICK_S = 0.5
+
+
+def _agy_stop_note(reason: str, model_refused: str = "") -> str:
+    """The chat line for a turn DATA stopped on its own."""
+    if reason == "model":
+        return (f"{model_refused}, so DATA stopped it before sending your message. "
+                f"DATA runs Gemini on the free Hydrogen model only, Captain.")
+    def _n(seconds: float, unit: int, word: str) -> str:
+        n = max(1, round(seconds / unit))
+        return f"{n} {word}" + ("" if n == 1 else "s")
+    if reason == "start":
+        return (f"Antigravity did not start within {_n(_AGY_START_TIMEOUT_S, 1, 'second')}, "
+                f"so DATA stopped it.")
+    if reason == "idle":
+        return (f"Antigravity went quiet for {_n(_AGY_IDLE_TIMEOUT_S, 60, 'minute')} without "
+                f"finishing, so DATA stopped it.")
+    if reason == "cap":
+        return (f"Antigravity ran past DATA's limit of {_n(_AGY_HARD_CAP_S, 60, 'minute')} "
+                f"for one turn, so DATA stopped it.")
+    return ""
+
+
 def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     """
     Gemini brain on Google's Antigravity CLI (`agy`), headless stream-json.
@@ -9739,8 +9787,7 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     problem = _agy.settings_problem()
     if problem:
         log.warning(f"[AGY] refused turn: {problem}")
-        send_sse('token', f"{problem} DATA runs Gemini on the free Google sign-in only, Captain, "
-                          "so it will not use that. Remove the setting, then try again.")
+        send_sse('token', f"{problem} DATA runs Gemini on the free Google sign-in only, Captain.")
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
@@ -9762,14 +9809,11 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     log.info(f"[AGY] subprocess starting model={model} read_only={_turn_read_only()} "
              f"prompt_len={len(full_input)}")
 
-    kw = {}
-    if os.name == "nt":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=_agy_child_env(), **kw,
+            cwd=_active_cwd(), env=_agy_child_env(), **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
     except OSError as e:
@@ -9778,21 +9822,36 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
         send_sse('done', '')
         return
 
-    # stderr is read line by line: with no session agy prints "Authentication
-    # required" and then WAITS a minute for a pasted code, so a block read
-    # would never return. The first such line stops the turn at once.
     from collections import deque
     stderr_tail = deque(maxlen=128)
     auth_hit = threading.Event()
+    prompt_ok = threading.Event()    # init arrived, on a Hydrogen model
+    turn_over = threading.Event()    # the stdout loop has finished
+    started = time.monotonic()
+    last_output = [started]          # stdout or stderr, for the idle limit
+    stop_reason: list = []           # watchdog or model guard; first one wins
+    stop_lock = threading.Lock()
 
+    def _stop(reason: str) -> None:
+        with stop_lock:
+            if stop_reason or turn_over.is_set():
+                return
+            stop_reason.append(reason)
+        log.warning(f"[AGY] stopping the CLI ({reason})")
+        _kill_proc_tree(proc)
+
+    # stderr is read line by line: with no session agy prints "Authentication
+    # required" and then WAITS a minute for a pasted code, so a block read
+    # would never return. The first such line stops the turn at once.
     def drain_stderr():
         try:
             for ln in iter(proc.stderr.readline, ""):
+                last_output[0] = time.monotonic()
                 if auth_hit.is_set():
                     continue
                 if _agy.AUTH_REQUIRED_RE.search(ln):
                     auth_hit.set()
-                    log.warning("[AGY] CLI asked for a sign-in mid-turn; stopping it")
+                    log.warning("[AGY] CLI asked for a sign-in; stopping it")
                     _kill_proc_tree(proc)
                     continue
                 stderr_tail.append(ln)
@@ -9801,9 +9860,17 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
     stderr_thread.start()
 
-    # The prompt is one stream-json line. stdin stays open until the result
+    # The prompt is one stream-json line, held back until the init event.
+    # With no session agy reads stdin for a pasted sign-in code, so a prompt
+    # written up front could be taken (and sent to Google) as that code; init
+    # only arrives once agy has a session, and it names the model, which must
+    # be Hydrogen before anything is sent (agy prints init before it reads
+    # stdin, checked live on v1.5.20). stdin then stays open until the result
     # event arrives: closing it ends the agy session.
     def _feed_stdin():
+        while not prompt_ok.wait(0.1):
+            if turn_over.is_set() or auth_hit.is_set() or stop_reason:
+                return
         try:
             proc.stdin.write(_agy.user_message(full_input))
             proc.stdin.flush()
@@ -9811,13 +9878,36 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
             log.warning(f"[AGY] stdin write failed: {ex!r}")
     threading.Thread(target=_feed_stdin, daemon=True).start()
 
+    # Before init the start limit applies; after it, the idle limit.
+    def _watchdog():
+        while not turn_over.wait(_AGY_WATCH_TICK_S):
+            now = time.monotonic()
+            if not prompt_ok.is_set():
+                if now - started > _AGY_START_TIMEOUT_S:
+                    return _stop("start")
+            elif now - last_output[0] > _AGY_IDLE_TIMEOUT_S:
+                return _stop("idle")
+            if now - started > _AGY_HARD_CAP_S:
+                return _stop("cap")
+    threading.Thread(target=_watchdog, daemon=True, name="agy-watchdog").start()
+
     parser = _agy.StreamParser()
     terminal_received = False
     stream_error = ""
+    model_refused = ""
     try:
         for line in proc.stdout:
+            last_output[0] = time.monotonic()
             for kind, val in parser.feed(line):
-                if kind == "token":
+                if kind == "init":
+                    model_refused = _agy.model_problem(val)
+                    if model_refused:
+                        _stop("model")
+                        break
+                    if not val:
+                        log.warning("[AGY] init named no model; relying on --model")
+                    prompt_ok.set()
+                elif kind == "token":
                     send_sse('token', val)
                 elif kind == "thinking":
                     send_sse('thinking', val)
@@ -9825,12 +9915,13 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
                     _note_tool_use(f"agy:{val}")
                 elif kind == "result":
                     terminal_received = True
-            if terminal_received:
+            if terminal_received or model_refused:
                 break   # one prompt, one result: the turn is complete
     except Exception as e:
         log.warning(f"[AGY] stream read failed: {e}")
         stream_error = f"stream error: {e}"
     finally:
+        turn_over.set()
         try:
             proc.stdin.close()
         except (OSError, ValueError):
@@ -9847,20 +9938,28 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     preempted    = getattr(proc, "_preempted", False)
     user_stopped = getattr(proc, "_user_stopped", False)
     auth_required = auth_hit.is_set()
+    stopped = stop_reason[0] if stop_reason else ""
     was_killed = ((proc.returncode is not None and proc.returncode < 0)
-                  and not preempted and not terminal_received and not auth_required) or user_stopped
+                  and not preempted and not terminal_received and not auth_required
+                  and not stopped) or user_stopped
     _unregister_active_proc(proc)
     stderr_thread.join(timeout=0.5)
-    stderr = "".join(list(stderr_tail)).strip()
+    stderr_lines = list(stderr_tail)
+    stderr = "".join(stderr_lines).strip()
     final_text = parser.final_text()
     status = parser.status
     error_text = stream_error
     if status and status != "SUCCESS":
         error_text = parser.error or error_text or f"Antigravity ended the turn ({status})."
+    stop_note = _agy_stop_note(stopped, model_refused) if stopped else ""
     usage = parser.usage()
+    # Usage is logged under the model agy says it ran (a Hydrogen slug, or the
+    # refused one), else the requested slug (no report, or a display name).
+    ran_model = parser.model if (_agy.is_hydrogen(parser.model) or model_refused) else model
     log.info(f"[AGY] done exit={proc.returncode} status={status or '-'} final_len={len(final_text)} "
-             f"in={usage['input_tokens']} out={usage['output_tokens']} preempted={preempted} "
-             f"auth_required={auth_required} error={error_text[:160]!r} stderr={stderr[-200:]!r}")
+             f"model={ran_model} in={usage['input_tokens']} out={usage['output_tokens']} "
+             f"preempted={preempted} auth_required={auth_required} stopped={stopped or '-'} "
+             f"error={error_text[:160]!r} stderr={stderr[-200:]!r}")
 
     if preempted:
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
@@ -9880,9 +9979,18 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
             send_sse('token', "\n\n")
         final_text = _emit_login_needed(send_sse, "gemini")
         error_text = error_text or "auth"
-    elif not final_text.strip() and _failover.claim_limit_text(f"{error_text}\n{stderr}"):
+    elif stop_note:
+        # DATA stopped the turn itself (watchdog, or a non-Hydrogen model).
+        note = f"\n\n({stop_note})" if final_text.strip() else stop_note
+        send_sse('token', note)
+        final_text += note
+        error_text = error_text or stop_note
+    elif not final_text.strip() and _failover.claim_limit_text(
+            f"{error_text}\n{''.join(stderr_lines[-5:])}"):
         # The free quota ran out and the backup model is taking the turn over,
-        # so this runner writes no history for it.
+        # so this runner writes no history for it. Only the error and the last
+        # few stderr lines are matched, so an old "429" in the log tail of a
+        # turn that failed for another reason does not trigger a handoff.
         gemini_handed_off = True
         error_text = error_text or "quota limit"
     elif not final_text.strip():
@@ -9890,6 +9998,12 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
         send_sse('token', fallback)
         final_text = fallback
         error_text = error_text or "no output"
+    elif error_text:
+        # Part of a reply streamed, then the turn failed (the free quota ran
+        # out mid-answer, say). Say so rather than leave a reply that just stops.
+        note = f"\n\n(Antigravity stopped: {error_text.strip()[:300]})"
+        send_sse('token', note)
+        final_text += note
 
     if terminal_received and status == "SUCCESS":
         _agy_record_session(True, "turn")
@@ -9908,7 +10022,7 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
         "input_tokens":      fresh_in,
         "output_tokens":     usage["output_tokens"],
         "cache_read_tokens": usage["cache_read_tokens"],
-        "models": [{"model": model, "input_tokens": fresh_in,
+        "models": [{"model": ran_model, "input_tokens": fresh_in,
                     "output_tokens": usage["output_tokens"],
                     "cache_read_tokens": usage["cache_read_tokens"],
                     "cache_write_tokens": 0, "cost_usd": 0.0}],
@@ -9988,7 +10102,7 @@ def ask_grok_cli_stream(message: str, project_path: str, send_sse) -> None:
         proc = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=_grok_child_env(),
+            cwd=_active_cwd(), env=_grok_child_env(), **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
     except OSError as e:
@@ -11258,12 +11372,52 @@ _session_turns = 0   # increments each exchange this session; starts at 0 so the
 _active_cli_procs: dict = {}
 _active_cli_procs_lock = threading.Lock()
 
+def _cli_spawn_kwargs(posix: bool | None = None) -> dict:
+    """Popen keyword arguments for every chat-brain CLI subprocess.
+    Windows: no console window. macOS/Linux: a new session, so the child leads
+    its own process group and _kill_proc_tree can killpg it cleanly. Without
+    it the child shares the bridge's group (the Mac app window starts the
+    bridge as a group leader), and killing "the child's group" kills DATA."""
+    posix = (os.name != "nt") if posix is None else posix
+    if posix:
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+def _kill_posix_tree(proc, pid: int) -> None:
+    """POSIX half of _kill_proc_tree. killpg only when the child leads a group
+    that is NOT the bridge's own; otherwise kill its descendants one by one
+    (psutil, when present) and then the child itself."""
+    import signal as _signal
+    try:
+        pgid = os.getpgid(pid)
+    except Exception:
+        pgid = None
+    if pgid is not None and pgid != os.getpgrp():
+        os.killpg(pgid, _signal.SIGKILL)
+        return
+    if pgid is not None:
+        log.warning(f"[proc-tree-kill] pid={pid} shares the bridge's process group; "
+                    f"killing its tree without killpg")
+    if psutil is not None:
+        try:
+            for child in psutil.Process(pid).children(recursive=True):
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    proc.kill()
+
+
 def _kill_proc_tree(proc) -> None:
     """Force-kill a CLI subprocess AND its descendants. claude.exe spawns its
     own child processes (tool runners, MCP servers, Bash subshells, etc.) —
     a plain proc.kill() only takes out the parent, leaving the children to
     keep looping in the background. On Windows we use `taskkill /F /T /PID`
-    to walk the tree; on POSIX we fall back to killpg of the proc group."""
+    to walk the tree; on POSIX we killpg the child's own process group (see
+    _cli_spawn_kwargs), never the bridge's."""
     if proc is None:
         return
     try:
@@ -11288,9 +11442,8 @@ def _kill_proc_tree(proc) -> None:
                 startupinfo=si,
             ).wait(timeout=5)
         else:
-            import signal as _signal
             try:
-                os.killpg(os.getpgid(pid), _signal.SIGKILL)
+                _kill_posix_tree(proc, pid)
             except Exception:
                 proc.kill()
     except Exception as ex:
