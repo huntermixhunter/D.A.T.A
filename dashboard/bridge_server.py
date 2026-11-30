@@ -5295,34 +5295,239 @@ TOOLS.append({
 
 # ── Tool executors ────────────────────────────────────────
 
-def tool_web_search(query: str) -> str:
-    """DuckDuckGo search — no API key required."""
+def _ws_clean(s: str) -> str:
+    """Strip tags and unescape entities from a scraped HTML fragment."""
+    s = re.sub(r"<[^>]+>", "", s)
+    return re.sub(r"\s+", " ", html_module.unescape(s)).strip()
+
+
+def _ws_fetch(url: str, timeout: int = 15) -> str:
+    """GET a search endpoint with a browser-shaped header set."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _ws_unwrap_bing(href: str) -> str:
+    """Bing wraps every result in a bing.com/ck/a redirect; recover the real URL."""
+    href = html_module.unescape(href or "")
+    if "bing.com/ck/a" not in href:
+        return href
     try:
-        encoded = urllib.parse.quote_plus(query)
-        url = f"https://html.duckduckgo.com/html/?q={encoded}&kl=us-en"
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        })
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
+        enc = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("u", [""])[0]
+        if enc.startswith("a1"):
+            b64 = enc[2:]
+            b64 += "=" * (-len(b64) % 4)
+            return base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return href
 
-        # Extract result snippets
-        titles   = re.findall(r'class="result__a"[^>]*>(.*?)</a>', raw, re.DOTALL)
-        snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', raw, re.DOTALL)
-        urls     = re.findall(r'class="result__url"[^>]*>(.*?)</span>', raw, re.DOTALL)
 
-        def clean(s):
-            s = re.sub(r'<[^>]+>', '', s)
-            return html_module.unescape(s).strip()
+def _ws_bing(query: str, limit: int) -> list:
+    """Primary backend. Returns [(title, url, snippet), ...]."""
+    raw = _ws_fetch("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
+                    + "&setlang=en&count=" + str(max(limit, 10)))
+    out = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', raw, re.DOTALL)[:limit]:
+        t = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.DOTALL)
+        u = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"', block, re.DOTALL)
+        s = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        title = _ws_clean(t.group(1)) if t else ""
+        url   = _ws_unwrap_bing(u.group(1)) if u else ""
+        snip  = _ws_clean(s.group(1)) if s else ""
+        if title or url:
+            out.append((title, url, snip))
+    return out
 
-        results = []
-        for i, (t, s) in enumerate(zip(titles[:6], snippets[:6])):
-            u = clean(urls[i]) if i < len(urls) else ""
-            results.append(f"{i+1}. {clean(t)}\n   {u}\n   {clean(s)}")
 
-        return "\n\n".join(results) if results else "No results found."
-    except Exception as e:
-        return f"Search error: {e}"
+def _ws_duckduckgo(query: str, limit: int) -> list:
+    """Fallback backend. DDG blocks datacenter and many residential IPs with a
+    challenge page that parses to zero results; kept because it costs nothing
+    to try and recovers automatically if the block lifts."""
+    raw = _ws_fetch("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query) + "&kl=us-en")
+    titles   = re.findall(r'class="result__a"[^>]*>(.*?)</a>', raw, re.DOTALL)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', raw, re.DOTALL)
+    urls     = re.findall(r'class="result__url"[^>]*>(.*?)</span>', raw, re.DOTALL)
+    out = []
+    for i, t in enumerate(titles[:limit]):
+        out.append((_ws_clean(t),
+                    _ws_clean(urls[i]) if i < len(urls) else "",
+                    _ws_clean(snippets[i]) if i < len(snippets) else ""))
+    return out
+
+
+def _ws_lite_ddg(query: str, limit: int) -> list:
+    """Second fallback: the DDG lite table layout, which uses different markup."""
+    raw = _ws_fetch("https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus(query))
+    out = []
+    for m in re.finditer(r'<a[^>]+class="result-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw, re.DOTALL):
+        out.append((_ws_clean(m.group(2)), html_module.unescape(m.group(1)), ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _ws_snip(text, limit: int = 300) -> str:
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _ws_post_json(url: str, payload: dict, key: str, timeout: int = 20) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+        "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _ws_ollama(query: str, limit: int) -> list:
+    """Ollama's hosted web search. Free tier with a free ollama.com account;
+    used only when OLLAMA_API_KEY is set (see docs.ollama.com/web-search)."""
+    data = _ws_post_json("https://ollama.com/api/web_search",
+                         {"query": query, "max_results": max(1, min(limit, 10))},
+                         os.environ.get("OLLAMA_API_KEY", "").strip())
+    return [(str(r.get("title") or ""), str(r.get("url") or ""), _ws_snip(r.get("content")))
+            for r in (data.get("results") or [])[:limit] if isinstance(r, dict)]
+
+
+def _ws_tavily(query: str, limit: int) -> list:
+    """Tavily search. The free key gives 1,000 searches a month with no card and
+    simply stops when they run out; a basic search costs one credit. Used only
+    when TAVILY_API_KEY is set."""
+    data = _ws_post_json("https://api.tavily.com/search",
+                         {"query": query, "max_results": max(1, min(limit, 10)),
+                          "search_depth": "basic"},
+                         os.environ.get("TAVILY_API_KEY", "").strip())
+    return [(str(r.get("title") or ""), str(r.get("url") or ""), _ws_snip(r.get("content")))
+            for r in (data.get("results") or [])[:limit] if isinstance(r, dict)]
+
+
+def _ws_wikipedia(query: str, limit: int) -> list:
+    """Wikipedia's search API: free, keyless and never bot-blocked, but it only
+    knows encyclopedia articles. The last resort when the web engines fail."""
+    url = ("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
+           "&utf8=1&srlimit=" + str(max(1, min(limit, 10))) + "&srsearch="
+           + urllib.parse.quote_plus(query))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "DATA-dashboard/1.0 (https://github.com/huntermixhunter/D.A.T.A)",
+        "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    out = []
+    for r in ((data.get("query") or {}).get("search") or [])[:limit]:
+        title = str(r.get("title") or "")
+        out.append((title, "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                    _ws_clean(str(r.get("snippet") or ""))))
+    return out
+
+
+# ── Relevance guard ─────────────────────────────────────────────────────────
+# Bing and DuckDuckGo now answer automated requests from home connections with a
+# bot challenge (DDG) or a degraded page of popular results that match one word
+# at most (Bing: "Kalimpong monastery guest house" returned Vampire Weekend
+# pages; "python asyncio gather vs wait" returned python.org's home page).
+# Measured 2026-11-29 with both urllib and curl. A small model handed those
+# rows treats them as real and invents the rest, so rows that do not match the
+# query are rejected like a failed backend.
+_WS_STOPWORDS = frozenset(
+    "the and for with from that this what which who whom whose when where why how are was "
+    "were has have had not but you your our their its can could should would will best top "
+    "near about into over under than then them they some any all more most less vs versus "
+    "site com www http https org net".split())
+
+
+def _ws_terms(query: str) -> list:
+    q = re.sub(r"\b\w+:\S+", " ", (query or "").lower())       # drop site:, filetype: and the like
+    seen = []
+    for t in re.findall(r"[a-z0-9][a-z0-9+#.\-]*[a-z0-9+#]|[a-z0-9]", q):
+        if len(t) >= 3 and t not in _WS_STOPWORDS and t not in seen:
+            seen.append(t)
+    return seen
+
+
+def _ws_relevant(query: str, rows: list) -> bool:
+    """True when at least one row mentions enough of the query's key terms in
+    its title or snippet: one of one or two terms, otherwise half of them."""
+    terms = _ws_terms(query)
+    if not terms:
+        return True
+    need = 1 if len(terms) <= 2 else (len(terms) + 1) // 2
+    for title, _url, snip in rows:
+        hay = f"{title} {snip}".lower()
+        if sum(1 for t in terms if t in hay) >= need:
+            return True
+    return False
+
+
+def _web_search_backends() -> list:
+    """Ordered (name, backend, keyed) chain; the first relevant answer wins.
+    Keyed APIs lead when their free key is set, because the keyless scrapes are
+    often blocked. Wikipedia is last: real, but encyclopedic."""
+    chain = []
+    if os.environ.get("OLLAMA_API_KEY", "").strip():
+        chain.append(("Ollama web search", _ws_ollama, True))
+    if os.environ.get("TAVILY_API_KEY", "").strip():
+        chain.append(("Tavily", _ws_tavily, True))
+    chain += [("Bing", _ws_bing, False), ("DuckDuckGo", _ws_duckduckgo, False),
+              ("DuckDuckGo Lite", _ws_lite_ddg, False), ("Wikipedia", _ws_wikipedia, False)]
+    return chain
+
+
+def tool_web_search(query: str) -> str:
+    """Web search with an automatic backend chain.
+
+    Returns results from the first backend whose rows match the query, or an
+    explicit TOOL FAILURE string. The failure wording matters: the old code
+    returned "No results found." whenever the scrape broke, which a model reads
+    as "that thing does not exist, try a different query", so it reworded the
+    same dead search until it burned the whole tool-round budget. A failure,
+    including a page of unrelated rows, must be reported as a failure.
+    """
+    attempted = []
+    chain = _web_search_backends()
+    for idx, (name, backend, keyed) in enumerate(chain):
+        try:
+            rows = backend(query, 6)
+        except Exception as e:
+            attempted.append(f"{name} ({type(e).__name__})")
+            log.warning(f"[WEB_SEARCH] backend {name} errored: {e}")
+            continue
+        if not rows:
+            attempted.append(f"{name} (0 results)")
+            continue
+        # A keyed search API ranks by meaning, so it is trusted as is; the
+        # scraped engines must prove their rows are about the query.
+        if not keyed and not _ws_relevant(query, rows):
+            attempted.append(f"{name} (unrelated results)")
+            log.warning(f"[WEB_SEARCH] {name} rows did not match {query!r}; first: {rows[0][0][:80]!r}")
+            continue
+        if idx:
+            log.info(f"[WEB_SEARCH] served by fallback backend {name}")
+        out = []
+        _nl = chr(10)
+        if name == "Wikipedia":
+            out.append("Source: Wikipedia search only (encyclopedia articles). General web "
+                       "search returned nothing usable, so do not treat this as a full web search.")
+        for i, (title, url, snip) in enumerate(rows, 1):
+            row = "{}. {}".format(i, title) + _nl + "   " + url
+            if snip:
+                row += _nl + "   " + snip
+            out.append(row)
+        return (_nl + _nl).join(out)
+
+    log.warning(f"[WEB_SEARCH] every backend failed for {query!r}: {attempted}")
+    return ("TOOL FAILURE: web_search found no usable results "
+            f"({', '.join(attempted)}). The search engines are blocking or degrading "
+            "automated requests, so this is NOT a statement that the topic has no "
+            "results. Rewording this query will not help. Either use web_extract on a "
+            "known URL, or tell the user that web search is not working right now "
+            "and answer only from what you know for certain, labeled as unverified.")
 
 
 def tool_web_extract(url: str) -> str:
