@@ -1834,6 +1834,37 @@ function _renderAttachmentTray(paneKey) {
   }).join('');
 }
 
+// A reply can still be running in a window on the bridge after this page
+// stopped listening to it (most often after the computer slept). Starting a new
+// turn there would kill it, so the bridge answers 409 instead of starting one.
+// Ask the user: OK resends with replace:true, Cancel returns null (nothing sent).
+const _KEPT_RUNNING_NOTE = 'Not sent: the earlier reply in this window is still running. '
+  + 'Your message is back in the box. Send it again once that reply is done, '
+  + 'or send it now and choose to stop the running reply.';
+
+async function _postChatStream(payload, signal, onResend) {
+  const post = (body) => fetch(`${API_BASE}/chat_stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify(body),
+  });
+  const res = await post(payload);
+  if (res.status !== 409) return res;
+  let info = {};
+  try { info = await res.clone().json(); } catch {}
+  if (!info || !info.busy) return res;
+  const q = Math.max(0, Number(info.quiet_secs) || 0);
+  const ago = q < 60 ? `${q} seconds ago` : `${Math.round(q / 60)} min ago`;
+  const stop = confirm(
+    `A reply is still running in this window (last output ${ago}).\n\n`
+    + `OK: stop that reply and send your new message.\n`
+    + `Cancel: let it keep running. Your message goes back in the box, unsent.`);
+  if (!stop) return null;
+  if (onResend) onResend();   // the dialog may have outlasted the idle watchdog
+  return post({ ...payload, replace: true });
+}
+
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
@@ -1916,6 +1947,7 @@ async function _dispatchChatMessage(text, attachments) {
   let serverError = '';      // text from an `error` event, if any
   let loginInfo = null;      // `needs_login` payload when the CLI is signed out
   let caughtError = '';      // fetch/stream exception text, for the status badge
+  let keptRunning = false;   // the user declined to replace a reply still running here
 
   // IDLE WATCHDOG (heartbeat-driven) — mirrors the project-pane path. A healthy
   // stream is NEVER silent: tokens, thinking lines, and a `: keepalive` SSE
@@ -1939,11 +1971,7 @@ async function _dispatchChatMessage(text, attachments) {
     // Honor the main pane's per-window provider override if a project is
     // active; otherwise fall through to the global ACTIVE_PROVIDER.
     const mainWs = [..._workspaces.values()].find(w => w.isMain);
-    const res = await fetch(`${API_BASE}/chat_stream`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: _abortController.signal,
-      body: JSON.stringify({
+    const res = await _postChatStream({
         message:      text,
         project_path: mainWs?.path || '',
         pane_id:      _paneId('main'),
@@ -1957,8 +1985,12 @@ async function _dispatchChatMessage(text, attachments) {
         crew:         MAIN_CHAT_CREW,
         attachments:  attachments,
         ..._buildPaneRoster('main'),   // open_panes + self_pane for inter-pane comms
-      }),
-    });
+      }, _abortController.signal, resetIdle);
+    if (!res) {
+      const e = new Error(_KEPT_RUNNING_NOTE);
+      e.keptRunning = true;
+      throw e;
+    }
 
     // Server returns 400 with {"error": "..."} when attachments are sent to
     // a non-multimodal provider, or when a file is too large. Surface that
@@ -2074,11 +2106,18 @@ async function _dispatchChatMessage(text, attachments) {
     if (loginInfo) _renderLoginNeededCard(_mainConsoleCtx(), loginInfo);
 
   } catch (e) {
-    caughtError = (e && e.message) || String(e || 'request failed');
+    keptRunning = !!(e && e.keptRunning);
+    caughtError = keptRunning ? '' : ((e && e.message) || String(e || 'request failed'));
     clearInterval(_streamTimerInterval); _streamTimerInterval = null;
     if (speakReply) _speakStreamEnd();
     thoughtEl.remove();
-    if (streamMsg) {
+    if (keptRunning) {
+      // The user chose to let the running reply finish: nothing was sent.
+      appendMessage('data', _KEPT_RUNNING_NOTE);
+      const inp = document.getElementById('chat-input');
+      if (inp && !inp.value.trim()) inp.value = text;
+      addLog('Not sent: a reply is still running in the main window');
+    } else if (streamMsg) {
       // Partial reply already on screen — keep what arrived rather than discard.
       _finalizeStreamBubble(streamMsg);
       if (watchdogFired) {
@@ -2106,7 +2145,9 @@ async function _dispatchChatMessage(text, attachments) {
   _inFlightUserBubble = null;
   // Status badge. A queued follow-up keeps the window WORKING, since the next
   // dispatch starts right away.
-  if (!_messageQueue.length) {
+  if (keptRunning) {
+    globalThis.PaneStatus?.stopped('main');
+  } else if (!_messageQueue.length) {
     const psError = watchdogFired ? 'The connection went silent and was aborted'
       : serverError ? serverError
       : caughtError ? (streamMsg ? `Interrupted: ${caughtError}` : 'No reply arrived (bridge offline or request failed)')
@@ -10010,13 +10051,10 @@ async function sendProjectMessage(wsId) {
     ? `[Assignment for this window: ${ws.role}]\n\n${text}`
     : text;
 
+  let keptRunning = false;   // the user declined to replace a reply still running here
   try {
     resetIdle();
-    const res = await fetch(`${API_BASE}/chat_stream`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
+    const res = await _postChatStream({
         message:      wireText,
         project_path: ws.path,
         pane_id:      _paneId(`ws${wsId}`),   // per-tab tag: isolates this pane from sibling tabs, stable across reloads/restarts
@@ -10027,10 +10065,15 @@ async function sendProjectMessage(wsId) {
         crew:         ws.crew,       // per-window agent (officer persona)
         attachments,
         ..._buildPaneRoster(`ws${wsId}`),   // open_panes + self_pane for inter-pane comms
-      }),
-    });
+      }, controller.signal, resetIdle);
+    if (!res) {
+      // The user chose to let the running reply finish: nothing was sent.
+      keptRunning = true;
+      removeThinkingFromPane(winEl);
+      appendMessageToPane(winEl, 'data', _KEPT_RUNNING_NOTE, ws.crew);
+      if (input && !input.value.trim()) input.value = text;
     // Surface 400s (e.g. attachments + text-only provider) before stream parse.
-    if (res.status === 400) {
+    } else if (res.status === 400) {
       removeThinkingFromPane(winEl);
       let errMsg = `HTTP 400`;
       try { const j = await res.json(); if (j && j.error) errMsg = j.error; } catch {}
@@ -10135,7 +10178,8 @@ async function sendProjectMessage(wsId) {
     if (idleTimer) clearTimeout(idleTimer);
     ws.isThinking = false;
     ws.abortController = null;
-    globalThis.PaneStatus?.finish(psKey, psOutcome || { error: 'The reply ended with no text' });
+    if (keptRunning) globalThis.PaneStatus?.stopped(psKey);
+    else globalThis.PaneStatus?.finish(psKey, psOutcome || { error: 'The reply ended with no text' });
     fetchVitals();
   }
 }
