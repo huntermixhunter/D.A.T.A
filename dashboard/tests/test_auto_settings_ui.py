@@ -73,6 +73,18 @@ class MergeTest(unittest.TestCase):
         _, errs = ar.validate_settings(bs._merge_router_settings({"category_floor": {"money": "fast"}}))
         self.assertTrue(errs)
 
+    def test_model_order_replaces_and_resets(self):
+        self._save({"order": ["codex", "claude-cli"], "bias": "save"})
+        s = self._save({"order": ["claude-cli", "codex", "ollama:qwen3:8b"]})
+        self.assertEqual(s["order"], ["claude-cli", "codex", "ollama:qwen3:8b"])
+        self.assertEqual(s["bias"], "save")
+        self.assertEqual(self._save({"order": []})["order"], [])
+
+    def test_model_order_rejects_bad_lists(self):
+        for bad in ("codex", ["codex", "codex"], ["codex", 3], [""]):
+            _, errs = ar.validate_settings(bs._merge_router_settings({"order": bad}))
+            self.assertTrue(errs, bad)
+
     def test_settings_survive_reload(self):
         self._save({"sticky_minutes": 25, "show_model_names": True})
         bs._router_settings_cache.update(key=None, data=None)
@@ -103,9 +115,12 @@ class PanelListsTest(unittest.TestCase):
         self.assertTrue(keys)
         for k in keys:
             self.assertIn(k, ar.COPY, k)
+        # Reasons only an extended build's router adds live in EXTRA_REASON.
+        extra = re.search(r"const EXTRA_REASON = \{(.*?)\};", _JS, re.S)
+        extra_keys = re.findall(r"'?([\w.]+)'?:\s*'", extra.group(1)) if extra else []
         for code in ar.COPY:
             if not code.startswith("cat."):
-                self.assertIn(code, keys, f"routing log has no wording for {code}")
+                self.assertIn(code, keys + extra_keys, f"routing log has no wording for {code}")
 
     def test_settings_keys_are_real(self):
         for key in re.findall(r"data-auto-(?:bool|select|int)=\"(\w+)\"|toggle\('(\w+)'", _JS):

@@ -1310,6 +1310,7 @@ from model_capabilities import (
 
 import provider_failover as _failover   # subscription usage meter + usage-limit failover
 import openrouter_free as _orf          # OpenRouter free backup (shared with LCARS)
+import cli_resume as _cli_resume        # "continue" reopens a session cut off at the limit
 
 # Checked in order, like _load_env_files: the install folder's .env, then
 # the legacy hermes one. Re-read when a file changes, so a key added while
@@ -4061,6 +4062,37 @@ def _extract_skill_description(skill_file: Path) -> str:
     return ""
 
 
+def _build_skills_manifest_compact() -> str:
+    """Skills block for Claude Code CLI turns.
+
+    Claude Code already lists every skill in CLAUDE_SKILLS_DIR, descriptions
+    included, in its own context. Repeating them in the soul re-billed about
+    19K characters on every model call of every turn, and the Hermes half told
+    the model to call a load_skill tool the CLI does not have. This lists only
+    the Hermes skills the CLI cannot see by itself, by name, plus how to open
+    one."""
+    if not SKILLS_DIR.exists():
+        return ""
+    have = set()
+    if CLAUDE_SKILLS_DIR.exists():
+        have = {d.name for d in CLAUDE_SKILLS_DIR.iterdir() if d.is_dir()}
+    names = sorted(
+        skill.name
+        for cat in SKILLS_DIR.iterdir() if cat.is_dir()
+        for skill in cat.iterdir()
+        if skill.is_dir() and (skill / "skill.md").exists() and skill.name not in have
+    )
+    if not names:
+        return ""
+    return (
+        "## Extra Skills (Hermes library)\n"
+        "Your Claude Code skills are already listed by the CLI; use the Skill tool for those. "
+        f"These extra skills live under {SKILLS_DIR}, one folder per category, each with a skill.md. "
+        "To use one, Glob for **/<name>/skill.md in that folder and Read it before acting.\n"
+        + ", ".join(names)
+    )
+
+
 def _build_skills_manifest() -> str:
     """
     Skill name + 1-line description list for the system prompt. Rebuilt fresh per
@@ -4326,7 +4358,11 @@ def _load_soul(mode: str = "api") -> str:
         if memory_content:
             soul += f"\n\n## Your Persistent Memory\nThe following are notes you have saved across sessions for this Captain. Consult this before answering questions about them or their prior work:\n\n{memory_content}"
 
-    manifest = _build_skills_manifest()
+    try:
+        _claude_cli = mode == "cli" and str(_current_provider_id() or "").startswith("claude-cli")
+    except Exception:
+        _claude_cli = False
+    manifest = _build_skills_manifest_compact() if _claude_cli else _build_skills_manifest()
     if manifest:
         soul += f"\n\n{manifest}"
 
@@ -8864,7 +8900,7 @@ _FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "op
                  "ollama": "Local model"}
 # Free backups that are full agents (they can edit files and run commands), so
 # they get every tool when the work needs the strongest model. Local models
-# always run read-only.
+# run read-only unless the router clears them to act (router 1.5.0 local_tools).
 _AUTO_BACKUP_ACTS = {"gemini"}
 # Backup order inside the router's backup pass (lower first). Free cloud tiers
 # always come before local models; among local models, the stronger first.
@@ -8933,7 +8969,7 @@ def _codex_auth_mode() -> str:
 _ollama_tags_cache = {"ts": 0.0, "names": None}
 
 
-def _ollama_installed_models() -> set | None:
+def _ollama_running_models() -> set | None:
     """Model tags the local Ollama daemon has, cached for 60 s. None when the
     daemon does not answer (then local models are not offered to Auto)."""
     now = time.time()
@@ -8980,6 +9016,7 @@ def _auto_candidates(snap: dict | None = None) -> list:
              "backup_rank": _AUTO_BACKUP_RANK.get(pid, 3 if fam == "ollama" else 9),
              "limited": False}
         why = None
+        transient = False             # set up, just unavailable for now
         if tier is None:
             why = "not rated for Auto"
         elif pid in _AUTO_EXCLUDED:
@@ -8991,6 +9028,7 @@ def _auto_candidates(snap: dict | None = None) -> list:
                    "OPENROUTER_API_KEY to the .env file in your DATA folder)")
         elif fam == "openrouter" and _openrouter_hold():
             why = _openrouter_hold()
+            transient = True
         elif not _auto_installed(pid):
             why = "not installed"
         elif fam == "codex" and _codex_auth_mode() != "chatgpt":
@@ -8999,11 +9037,13 @@ def _auto_candidates(snap: dict | None = None) -> list:
             why = "Antigravity is set to bill an API key, so Auto will not use it"
         elif fam == "gemini" and _agy_signed_out_for_auto():
             why = "Gemini is signed out (type `gemini login` in a chat)"
+            transient = True
         elif fam == "ollama" and "cloud" in str(cfg.get("model", "")).lower():
             why = "cloud model"
-        elif fam == "ollama" and cfg.get("model") not in (_ollama_installed_models() or set()):
+        elif fam == "ollama" and cfg.get("model") not in (_ollama_running_models() or set()):
             why = "local model not running or not downloaded"
         else:
+            transient = True          # limits and sign-outs below pass
             try:
                 if _failover.limited_until(fam):
                     why = f"{_FAMILY_LABEL.get(fam, fam)} is at its usage limit"
@@ -9020,6 +9060,7 @@ def _auto_candidates(snap: dict | None = None) -> list:
                     c["headroom_pct"] = max(0, 100 - max(pcts))
         c["eligible"] = why is None
         c["why_not"] = why or ""
+        c["setup"] = why is None or transient
         out.append(c)
     return out
 
@@ -9281,15 +9322,19 @@ def _route_effort(rec: dict, pid: str, tier: str, d, settings: dict, retry: bool
     return effective_effort(_current_effort(), levels), auto and len(levels) > 1
 
 
-def _auto_tools_for(pid: str, tier: str, min_tier: str, backup: bool) -> tuple:
+def _auto_tools_for(pid: str, tier: str, min_tier: str, backup: bool, acts: bool = False) -> tuple:
     """(read_only, work_tier) for an Auto pick. Below the top tier a turn runs
     read-only (Task A6). A free backup that is a full agent stands in for the
-    strongest model when the work needs it, so it gets every tool then; a
-    local model is always read-only. work_tier drives the retry rules."""
+    strongest model when the work needs it, so it gets every tool then. A
+    local model runs read-only unless the router cleared it to act (`acts`:
+    the local_tools setting, everyday changes only). work_tier drives the
+    retry rules."""
     TOP = _auto_router.TOP
     if backup:
         if pid in _AUTO_BACKUP_ACTS and min_tier == TOP:
             return False, TOP
+        if acts:
+            return False, tier
         return True, tier
     return tier != TOP, tier
 
@@ -9351,7 +9396,8 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
         pid = d.provider_id if d.provider_id in PROVIDERS else fallback_pid
         tier = d.tier if pid == d.provider_id else (_auto_router.provider_tier(pid) or _auto_router.TOP)
         backup = bool(d.backup and pid == d.provider_id)
-        read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, backup)
+        read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, backup,
+                                               bool(getattr(d, "backup_acts", False)))
         if escalated and d.reason_code == "redo":
             d.reason_code = "escalated"
             d.reason_text = _auto_router.reason_copy("escalated")[1]
@@ -9428,7 +9474,8 @@ def _auto_takeover_runner(pid: str):
             try:
                 settings = _router_settings()
                 tier = d.tier or _auto_router.provider_tier(pid) or _auto_router.TOP
-                read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, bool(d.backup))
+                read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, bool(d.backup),
+                                                       bool(getattr(d, "backup_acts", False)))
                 rec.update(chosen_provider=pid, chosen_tier=tier, read_only=read_only,
                            route_reason=d.reason_code)
                 rec["_auto_tier"] = work_tier
@@ -9487,40 +9534,56 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
     parses events line by line, and fires real SSE updates as tools execute.
     """
     global _session_turns
-    prompt = _with_recent_conversation(message)
-
-    active_path = project_path or _project_path
-    if active_path:
-        prompt = f"[Active project: {active_path}]\n\n{prompt}"
-
-    # Ship notification — one-shot background-job results (self-update, etc.).
-    # This is the live main-channel path, so Data reliably sees the note here.
+    # A "continue" after a turn that stopped at the usage limit reopens that
+    # turn's CLI session (cli_resume.py). The session already holds the recent
+    # conversation, the recall hints, and every file it read, so none of the
+    # context blocks below are sent again.
+    pane_key = getattr(_history_state, "key", "") or ""
+    resume_sid = None
     try:
-        _notif = _data_notification_hint()
-        if _notif:
-            prompt = _notif + "\n\n" + prompt
+        _last = conversation_history[-1] if len(conversation_history) else None
+        _last_reply = _last.get("content", "") if isinstance(_last, dict) and _last.get("role") == "assistant" else ""
+        resume_sid = _cli_resume.take(pane_key, message, _active_cwd(), _last_reply)
     except Exception as e:
-        log.warning(f"[data-notify] CLI inject failed: {e}")
+        log.warning(f"[RESUME-CLI] lookup failed: {e!r}")
 
-    # Auto memory-bank recall — surface relevant past context from EVERY pane so
-    # the Captain never has to prod ("search your memory banks"). This is the CLI
-    # path the Captain actually runs, which previously had NO auto-recall at all.
-    # Best-effort: a recall hiccup must never block the turn.
-    try:
-        _recall_block = auto_recall_hint(message)
-        if _recall_block:
-            prompt = _recall_block + "\n\n" + prompt
-    except Exception as e:
-        log.warning(f"[RECALL] CLI auto-hint failed: {e}")
+    if resume_sid:
+        prompt = _cli_resume.resume_prompt(message, speaker="Captain")
+    else:
+        prompt = _with_recent_conversation(message)
 
-    # Session resume (CLI path) — prepend the per-pane "where each window left
-    # off" digest when the Captain asks a resume-shaped question.
-    try:
-        _resume_block = resume_digest_hint(message)
-        if _resume_block:
-            prompt = _resume_block + "\n\n" + prompt
-    except Exception as e:
-        log.warning(f"[RESUME] CLI inject failed: {e}")
+        active_path = project_path or _project_path
+        if active_path:
+            prompt = f"[Active project: {active_path}]\n\n{prompt}"
+
+        # Ship notification — one-shot background-job results (self-update, etc.).
+        # This is the live main-channel path, so Data reliably sees the note here.
+        try:
+            _notif = _data_notification_hint()
+            if _notif:
+                prompt = _notif + "\n\n" + prompt
+        except Exception as e:
+            log.warning(f"[data-notify] CLI inject failed: {e}")
+
+        # Auto memory-bank recall — surface relevant past context from EVERY pane so
+        # the Captain never has to prod ("search your memory banks"). This is the CLI
+        # path the Captain actually runs, which previously had NO auto-recall at all.
+        # Best-effort: a recall hiccup must never block the turn.
+        try:
+            _recall_block = auto_recall_hint(message)
+            if _recall_block:
+                prompt = _recall_block + "\n\n" + prompt
+        except Exception as e:
+            log.warning(f"[RECALL] CLI auto-hint failed: {e}")
+
+        # Session resume (CLI path) — prepend the per-pane "where each window left
+        # off" digest when the Captain asks a resume-shaped question.
+        try:
+            _resume_block = resume_digest_hint(message)
+            if _resume_block:
+                prompt = _resume_block + "\n\n" + prompt
+        except Exception as e:
+            log.warning(f"[RESUME] CLI inject failed: {e}")
 
     # Stage attachments for the CLI subprocess. Text content folds inline;
     # image/PDF go to a temp dir and we tell Claude to Read them by path.
@@ -9545,6 +9608,8 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
     effort_args = _claude_effort_args()
     _eff_label  = f" · effort {effort_args[1]}" if effort_args else ""
     send_sse('thinking', f"*Standard Mode ({cli_model}{_eff_label}) — initiating*")
+    if resume_sid:
+        send_sse('thinking', "Reopening the session that stopped at the usage limit")
     soul_file_path = None
     try:
         # Strip API key so claude CLI uses subscription auth, not API credits
@@ -9574,7 +9639,8 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
             mode="w", suffix=".txt", delete=False, encoding="utf-8")
         sf.write(soul_cli); sf.close()
         soul_file_path = sf.name
-        log.info(f"[CLI-STREAM] subprocess starting model={cli_model} prompt_len={len(prompt)} exe={claude_exe!r}")
+        log.info(f"[CLI-STREAM] subprocess starting model={cli_model} prompt_len={len(prompt)} exe={claude_exe!r}"
+                 f"{' resume=' + resume_sid if resume_sid else ''}")
         # Prompt goes in via STDIN, not as a positional arg. On a fresh Windows
         # install `claude` resolves to the npm `.cmd` shim; pushing the prompt
         # through a .cmd shim's `%*` mangles/truncates it (newlines, quotes,
@@ -9585,6 +9651,7 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
         proc = subprocess.Popen(
             [claude_exe, "--print", "--output-format", "stream-json", "--verbose",
              "--model", cli_model,
+             *(["--resume", resume_sid] if resume_sid else []),
              *effort_args,
              *_claude_permission_args(),
              "--system-prompt-file", soul_file_path],
@@ -9623,6 +9690,10 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
         return
 
     final_text = ""
+    # The CLI session this turn ran in (every stream event carries it) and
+    # whether the CLI got as far as emitting anything; see cli_resume.py.
+    cli_session_id = ""
+    got_event = False
     # Per-reply usage tag, filled from the CLI's final `result` event.
     usage_meta = _empty_usage_meta(_current_provider_id())
     # Set when Claude Code reports it is signed out ("Not logged in · Please run
@@ -9650,6 +9721,9 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
                 log.debug(f"[CLI-STREAM] non-JSON line: {line[:80]}")
                 continue
 
+            got_event = True
+            if not cli_session_id and isinstance(ev.get("session_id"), str):
+                cli_session_id = ev["session_id"]
             etype = ev.get("type", "")
             log.debug(f"[CLI-STREAM] event type={etype!r}")
             if _crew:
@@ -9790,6 +9864,18 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
         _cleanup_cli_attachments(attach_tmpdir)
         return
 
+    if resume_sid and not got_event and not was_killed and not backstop_killed:
+        # The CLI could not reopen the session (it printed an error and
+        # exited before any event). Run the turn the normal way instead; the
+        # saved session was already used up, so this cannot loop.
+        log.warning(f"[RESUME-CLI] resume of {resume_sid} failed, running fresh: "
+                    f"exit={proc.returncode} stderr={stderr[:200]!r}")
+        if soul_file_path:
+            try: os.unlink(soul_file_path)
+            except OSError: pass
+        _cleanup_cli_attachments(attach_tmpdir)
+        return ask_hermes_cli_stream(message, project_path, send_sse)
+
     if was_killed:
         msg = "Aborted, Captain."
         if not final_text:
@@ -9822,6 +9908,11 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
             del conversation_history[:-MAX_HISTORY]
         _save_history(conversation_history)
         _session_turns += 1
+        # Stopped at the usage limit with no model to hand the turn to: keep
+        # the session so a "continue" can reopen it.
+        _fctx = _failover.current()
+        if _fctx is not None and _fctx.limit is not None and not _fctx.handoff_to and cli_session_id:
+            _cli_resume.remember(pane_key, cli_session_id, _active_cwd(), final_text)
 
     # The usage is real even on an abort or a failover handoff (the tokens
     # were spent), so it is always logged and always sent.
@@ -14741,6 +14832,14 @@ class Handler(BaseHTTPRequestHandler):
             if _auto_router is None:
                 self._json({"error": "Auto is unavailable on this install"}, 503)
                 return
+            try:
+                if "refresh" in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query):
+                    _ollama_installed_models(force=True)
+                    _auto_avail_cache.clear()
+                    _ollama_tags_cache.update(ts=0.0, names=None)
+                _sync_ollama_providers()
+            except Exception as e:
+                log.warning(f"[ROUTER] model rescan failed: {e!r}")
             self._json({"settings": _router_settings(), "candidates": _auto_candidates(),
                         "default_provider": ACTIVE_PROVIDER,
                         "router_version": _auto_router.ROUTER_VERSION,
@@ -17260,6 +17359,7 @@ if __name__ == "__main__":
     # Usage meter + limit failover: restore state (any active limit and the
     # Settings switch), then poll both subscriptions in the background.
     _failover.init(PROJECT_DIR / "provider_failover_state.json")
+    _cli_resume.init(PROJECT_DIR / "cli_resume_state.json")
     _failover.start_poller(lambda: _provider_executable("claude-cli") or None,
                            lambda: _provider_executable("codex") or None)
     # Email-cockpit brain: restore the persisted mail model (cloud default or a

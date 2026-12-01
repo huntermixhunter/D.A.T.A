@@ -94,3 +94,4 @@ dashboard/.skill_library_backups/
 
 # Private design transcripts (kept in the private repo only)
 dashboard/docs/DESIGN_*conversation*.md
+cli_resume_state.json

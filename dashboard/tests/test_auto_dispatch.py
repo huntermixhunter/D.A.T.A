@@ -62,7 +62,7 @@ class _Base(unittest.TestCase):
             mock.patch.object(bs._failover, "limited_until", return_value=None),
             mock.patch.object(bs, "_provider_available", return_value=True),
             mock.patch.object(bs, "_codex_auth_mode", return_value="chatgpt"),
-            mock.patch.object(bs, "_ollama_installed_models",
+            mock.patch.object(bs, "_ollama_running_models",
                               return_value={p.get("model") for p in bs.PROVIDERS.values()}),
             mock.patch.object(bs, "ACTIVE_PROVIDER", "claude-cli"),
             mock.patch.object(bs, "ACTIVE_EFFORT", ""),
@@ -178,10 +178,10 @@ class CandidatesTest(_Base):
         self.assertIn("limit", c["claude-cli-haiku"]["why_not"])
 
     def test_local_model_not_downloaded_is_ineligible(self):
-        with mock.patch.object(bs, "_ollama_installed_models", return_value=set()):
+        with mock.patch.object(bs, "_ollama_running_models", return_value=set()):
             c = self.cands()
         self.assertFalse(c["ollama"]["eligible"])
-        with mock.patch.object(bs, "_ollama_installed_models", return_value=None):
+        with mock.patch.object(bs, "_ollama_running_models", return_value=None):
             self.assertFalse(self.cands()["ollama"]["eligible"])
 
     def test_headroom_from_meter(self):
@@ -1204,7 +1204,7 @@ class OpenRouterAutoTest(_OpenRouterBase):
 
     def test_nothing_left_explains_in_plain_words(self):
         self.out = {"claude", "codex", "gemini"}
-        with mock.patch.object(bs, "_ollama_installed_models", return_value=set()):
+        with mock.patch.object(bs, "_ollama_running_models", return_value=set()):
             answered, _, text, _ = self.or_chain("explain how tides work", _OR_DAILY)
         self.assertEqual(answered, "openrouter")
         self.assertIn("free daily request allowance is used up", text)

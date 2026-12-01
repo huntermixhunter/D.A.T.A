@@ -4,6 +4,8 @@ Picks the cheapest model the user already pays for (or runs locally) that is
 strong enough for one chat message, and explains the choice in plain words.
 When every subscription model is out (usage limits, signed out), a free
 backup answers instead: a free cloud tier first, then a local model.
+Among models at the same level, the user's model order in Settings wins
+(router 1.6.0); it also sets the order the free backups are tried in.
 See docs/SPEC_auto_router.md, Sections 6 and 9.2.
 
 This module is deliberately pure. It imports nothing from the bridge: the
@@ -25,7 +27,7 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Iterable, Optional
 
-ROUTER_VERSION = "1.4.0"
+ROUTER_VERSION = "1.6.0"
 BUILTIN_CATALOG_VERSION = "builtin-2026-11-29"
 
 # ── Tiers ────────────────────────────────────────────────────────────────────
@@ -588,19 +590,25 @@ DEFAULT_SETTINGS = {
     "category_floor": {},            # category -> "auto"|"fast"|"standard"|"strongest"
     "allowed": {},                   # provider id -> bool (absent means default)
     "model_overrides": {},           # provider id -> "fast"|"standard"|"strongest"|"off"
+    "order": [],                     # provider ids, most preferred first (empty: built-in order)
     "triage": True,
     "triage_backend": "auto",
     "escalation": True,
     "auto_effort": True,             # pick the effort level when Effort is on Auto
     "allow_step_down_on_limit": False,
     "free_fallback": True,           # free backups when every subscription is out
+    "local_tools": True,             # the local backup may run tools for everyday work
     "sticky_minutes": 10,
     "show_model_names": False,
 }
 
+# Longest model order the settings file keeps (far more than any install has).
+MAX_ORDER = 200
+MAX_ID = 200                         # longest model id (local model names can be long)
+
 # Settings that are plain true/false switches.
 BOOL_SETTINGS = ("triage", "escalation", "auto_effort", "allow_step_down_on_limit",
-                 "free_fallback", "show_model_names")
+                 "free_fallback", "local_tools", "show_model_names")
 
 
 def normalize_settings(raw: Optional[dict]) -> dict:
@@ -625,6 +633,13 @@ def normalize_settings(raw: Optional[dict]) -> dict:
     if isinstance(mo, dict):
         s["model_overrides"] = {str(k): v for k, v in mo.items()
                                 if v in ("fast", "standard", "strongest", "off")}
+    od = raw.get("order")
+    if isinstance(od, list):
+        seen = []
+        for pid in od:
+            if isinstance(pid, str) and pid and len(pid) <= MAX_ID and pid not in seen:
+                seen.append(pid)
+        s["order"] = seen[:MAX_ORDER]
     for key in BOOL_SETTINGS:
         if isinstance(raw.get(key), bool):
             s[key] = raw[key]
@@ -671,12 +686,22 @@ def validate_settings(raw) -> tuple:
             errors.append(f"{key} must be an object")
             continue
         for pid, v in val.items():
-            if not isinstance(pid, str) or not pid or len(pid) > 80:
+            if not isinstance(pid, str) or not pid or len(pid) > MAX_ID:
                 errors.append(f"{key} has a bad model id")
             elif key == "allowed" and not isinstance(v, bool):
                 errors.append(f"allowed.{pid} must be true or false")
             elif key == "model_overrides" and v not in ("fast", "standard", "strongest", "off"):
                 errors.append(f"model_overrides.{pid} must be fast, standard, strongest or off")
+    if "order" in raw:
+        od = raw["order"]
+        if not isinstance(od, list):
+            errors.append("order must be a list of model ids")
+        elif len(od) > MAX_ORDER:
+            errors.append(f"order can list at most {MAX_ORDER} models")
+        elif any(not isinstance(pid, str) or not pid or len(pid) > MAX_ID for pid in od):
+            errors.append("order has a bad model id")
+        elif len(set(od)) != len(od):
+            errors.append("order lists a model twice")
     for key in BOOL_SETTINGS:
         if key in raw and not isinstance(raw[key], bool):
             errors.append(f"{key} must be true or false")
@@ -830,6 +855,7 @@ class Decision:
     decided_ms: int = 0
     effort: str = "high"             # suggested effort level (used only when Effort is on Auto)
     backup: bool = False             # a free backup answered because no subscription could
+    backup_acts: bool = False        # that backup is a local model running with tools (local_tools)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -1380,6 +1406,14 @@ def plan(ctx: RouteContext) -> Decision:
 
 
 # ── Model selection (spec 6.6 and 6.10) ─────────────────────────────────────
+def order_rank(settings: dict) -> Callable[[str], int]:
+    """Position of a model in the user's order (Settings, "Models and order").
+    Models not in the list come after every listed one; an empty list ranks
+    every model the same, which keeps the built-in order."""
+    pos = {pid: i for i, pid in enumerate(settings.get("order") or ())}
+    return lambda pid: pos.get(pid, len(pos))
+
+
 def _candidate_tier(c: dict, settings: dict) -> Optional[str]:
     ov = settings["model_overrides"].get(c.get("pid", ""))
     if ov == "off":
@@ -1421,6 +1455,18 @@ def _usable(c: dict, d: Decision, settings: dict) -> tuple:
 # model can answer, and never for a task they cannot do: a read-only model
 # never takes a task that changes something.
 _DOING = frozenset({"action", "code_change", "release"})
+# Router 1.5.0: with the local_tools setting on, a local model that is the last
+# one standing may run tools for everyday changes (stop a server, edit a file),
+# so a usage limit no longer strands simple work. Never for releases, security,
+# money, health and legal work, or anything destructive (deleting, wiping).
+_LOCAL_NEVER_ACTS = frozenset({"release", "security", "money", "health_legal"})
+
+
+def local_may_act(categories: Iterable[str], settings: dict, rule_hits: Iterable[str] = ()) -> bool:
+    """True when a local backup may run with tools for this turn."""
+    cats = set(categories)
+    return (bool(settings.get("local_tools")) and bool(cats & _DOING)
+            and not cats & _LOCAL_NEVER_ACTS and "act.destroy" not in set(rule_hits))
 
 
 def _backup_usable(c: dict, d: Decision, settings: dict) -> tuple:
@@ -1437,7 +1483,8 @@ def _backup_usable(c: dict, d: Decision, settings: dict) -> tuple:
     cats = set(d.categories) | {d.category}
     if "vision" in cats and not c.get("vision", False):
         return False, "cannot read attachments"
-    if cats & _DOING and (c.get("local") or not c.get("acts", False)):
+    if cats & _DOING and not (local_may_act(cats, settings, d.rule_hits) if c.get("local")
+                              else c.get("acts", False)):
         return False, "cannot make changes"
     full_tools = bool(c.get("acts")) and not c.get("local") and d.min_tier == TOP
     if (c.get("read_only_ok") is False and not full_tools
@@ -1452,10 +1499,12 @@ def _limited_skip(c: dict) -> bool:
 
 
 def _pick_backup(d: Decision, candidates: list, settings: dict, skipped: list) -> Optional[dict]:
-    """The best free backup that can take this turn: free cloud tiers before
-    local models, then each candidate's backup_rank."""
+    """The best free backup that can take this turn: the user's model order
+    first, then free cloud tiers before local models, then each candidate's
+    backup_rank."""
+    user_rank = order_rank(settings)
     pool = [c for c in candidates if c.get("reserve") or c.get("local")]
-    pool.sort(key=lambda c: (1 if c.get("local") else 0,
+    pool.sort(key=lambda c: (user_rank(str(c.get("pid"))), 1 if c.get("local") else 0,
                              int(c.get("backup_rank") if c.get("backup_rank") is not None else 99),
                              str(c.get("pid"))))
     for c in pool:
@@ -1489,9 +1538,15 @@ def select(d: Decision, candidates: Iterable[dict], ctx: RouteContext) -> Decisi
             skipped.append({"pid": c.get("pid"), "why_not": why})
     d.skipped = skipped
 
+    # Among models at the chosen level: the one this conversation is already
+    # using (sticky), then the user's model order, then the home model's
+    # family, the most usage left, and the lowest cost.
+    user_rank = order_rank(settings)
+
     def order(c):
         return (
             0 if c.get("pid") == warm_pid else 1,
+            user_rank(str(c.get("pid"))),
             0 if home_family and c.get("family") == home_family else 1,
             -float(c.get("headroom_pct") if c.get("headroom_pct") is not None else 0),
             int(c.get("cost_rank") or 0),
@@ -1532,6 +1587,10 @@ def select(d: Decision, candidates: Iterable[dict], ctx: RouteContext) -> Decisi
             d.limited_family = home_family if (subs_limited and home_family) else None
             d.fallback = d.reason_code = code
             d.reason_text = reason_copy(code)[1]
+            if backup.get("local") and local_may_act(set(d.categories) | {d.category}, settings, d.rule_hits):
+                d.backup_acts = True
+                d.reason_text = d.reason_text.split(" It can read")[0] + (
+                    " It may make everyday changes, so check its work.")
             return d
     if chosen is None:
         d.provider_id = ctx.home_provider or None
