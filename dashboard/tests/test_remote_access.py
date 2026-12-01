@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import logging
+import re
 import sys
 import tempfile
 import threading
@@ -294,7 +295,11 @@ class HttpTests(SetupTests):
         source = Path(ra.__file__).with_name("bridge_server.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         handler_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Handler")
-        self.ns = {"BaseHTTPRequestHandler": BaseHTTPRequestHandler, "remote_access": ra,
+        # do_GET refuses network-share paths first; load those guards from the real source too.
+        guards = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name in ("_is_network_path", "_query_has_network_path")]
+        self.assertEqual(len(guards), 2)
+        self.ns = {"BaseHTTPRequestHandler": BaseHTTPRequestHandler, "remote_access": ra, "re": re,
                    "REMOTE_ACCESS": self.manager, "DATA_BRIDGE_TOKEN": "", "Path": Path,
                    "urllib": urllib, "json": json, "log": logging.getLogger("remote-test"),
                    "marketplace": SimpleNamespace(handle_http=lambda _h: False),
@@ -303,7 +308,7 @@ class HttpTests(SetupTests):
                    "skill_search": SimpleNamespace(handle_http=lambda _h: False),
                    "skill_library": SimpleNamespace(handle_http=lambda _h: False),
                    "__file__": str(Path(self.temp.name, "bridge_server.py"))}
-        exec(compile(ast.Module(body=[handler_class], type_ignores=[]), "bridge_handler_test", "exec"), self.ns)
+        exec(compile(ast.Module(body=[*guards, handler_class], type_ignores=[]), "bridge_handler_test", "exec"), self.ns)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.ns["Handler"])
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
