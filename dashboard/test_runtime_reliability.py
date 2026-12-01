@@ -85,8 +85,9 @@ class RecallTests(unittest.TestCase):
         connect.assert_called_once_with(("127.0.0.1", 11434), timeout=0.35)
 
     def test_embedder_recovers_after_cooldown(self):
+        # A breaker trip follows earlier successful embeds, so the warm 5 s timeout applies.
         self.scope.update(_embed_fail_count=3, _embed_breaker_until=time.monotonic() - 1,
-                          _ollama_reachable=lambda: True)
+                          _ollama_reachable=lambda: True, _embed_warm=True)
         data = json.dumps({"embedding": [1.0] * self.scope["EMBED_DIMS"]}).encode()
         with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(data)) as request:
             self.assertEqual(len(self.scope["_embed_text"]("example")), 768 * 4)
@@ -181,10 +182,13 @@ class CompletionTests(unittest.TestCase):
                      _session_turns=0, _provider_executable=lambda _: "fake-codex",
                      _load_soul=lambda **_: "test soul", _build_history_prompt=lambda *_: "test prompt",
                      _current_provider_id=lambda: "codex", _current_effort=lambda: "",
-                     _codex_effort_args=lambda: [], PROVIDERS={"codex": {"model": "gpt-6-astra"}},
+                     _codex_effort_args=lambda: [], _codex_permission_args=lambda: [], PROVIDERS={"codex": {"model": "gpt-6-astra"}},
                      _active_cwd=lambda: ".", _register_active_proc=Mock(), _unregister_active_proc=Mock(),
                      conversation_history=[], MAX_HISTORY=20, _save_history=Mock(),
-                     cli_console=cli_console, _emit_login_needed=Mock(return_value="sign in"))
+                     cli_console=cli_console, _emit_login_needed=Mock(return_value="sign in"),
+                     _cli_spawn_kwargs=lambda: {}, _crew=None, _note_tool_use=Mock(),
+                     _failover=SimpleNamespace(claim_limit_text=lambda _text: False),
+                     _empty_usage_meta=lambda _provider="": {}, _log_usage=Mock())
         functions(scope, "ask_codex_cli_stream")
         events = []
         scope["ask_codex_cli_stream"]("test", "", lambda *event: events.append(event))
@@ -213,7 +217,7 @@ class CompletionTests(unittest.TestCase):
     def test_partial_marker_text_is_flushed_before_done(self):
         events = []
         scope = dict(json=json, log=Mock(), _MARKER_HANDLERS={"choice": Mock()},
-                     _MAX_MARKER_TAG_LEN=10, _TERMINAL_MARKERS=set())
+                     _MAX_MARKER_TAG_LEN=10, _TERMINAL_MARKERS=set(), _route_ctx=threading.local())
         functions(scope, "_marker_filter_sse")
         filtered = scope["_marker_filter_sse"](lambda *event: events.append(event))
         filtered("token", "answer <")

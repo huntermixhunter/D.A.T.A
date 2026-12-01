@@ -10,7 +10,7 @@
   <script src="https://d3js.org/d3.v7.min.js"></script>
   <link rel="stylesheet" href="theme.css?v=pane-reorder-20261030" />
   <link rel="stylesheet" href="event_horizon.css?v=1" />
-  <script type="module" src="appearance.mjs?v=2"></script>
+  <script type="module" src="appearance.mjs?v=3"></script>
   <link rel="stylesheet" href="skill_search.css?v=1" />
   <link rel="stylesheet" href="skill_library.css?v=1" />
   <link rel="stylesheet" href="advanced_tools.css?v=1" />
@@ -22,6 +22,7 @@
   <link rel="stylesheet" href="pane_status.css?v=1">
   <link rel="stylesheet" href="crew-deck/host.css?v=1">
   <link rel="stylesheet" href="arcade/host.css?v=1">
+  <link rel="stylesheet" href="terminal.css?v=1">
 </head>
 <body class="theme-minimal">
   <div id="app">
@@ -755,11 +756,18 @@
               <p class="settings-sub">Dashboard look. Applies instantly.</p>
               <div class="settings-opt-row" id="settings-theme-row">
                 <button class="settings-opt" data-theme="minimal" onclick="settingsSetTheme('minimal')">MINIMAL</button>
+                <button class="settings-opt" data-theme="terminal" onclick="settingsSetTheme('terminal')">TERMINAL</button>
                 <button class="settings-opt" data-theme="cyber"   onclick="settingsSetTheme('cyber')">CYBER</button>
                 <button class="settings-opt" data-theme="event-horizon" onclick="settingsSetTheme('event-horizon')">EVENT HORIZON</button>
               </div>
               <p class="settings-sub" id="theme-status" role="status">Every theme is available. Your choice is saved for this profile in this browser.</p>
-              <button class="settings-opt" type="button" onclick="closeSettings(); showPanel('arcade')">PLAY VOID PATROL</button>
+
+              <h3 class="settings-h">Customize <span id="theme-custom-theme"></span></h3>
+              <p class="settings-sub">Change the colors and fonts of the theme above. Each theme keeps its own changes, saved for this profile. Changed fields are marked *.</p>
+              <div class="theme-custom" id="theme-custom"></div>
+              <div class="settings-opt-row">
+                <button class="settings-opt" type="button" id="theme-custom-reset">RESET</button>
+              </div>
             </section>
 
             <!-- ACCOUNT — one identity for the dashboard, the Marketplace and

@@ -1,0 +1,285 @@
+/* ═══════════════════════════════════════════════════════════
+   TERMINAL THEME — body.theme-terminal (layered on .theme-minimal)
+   Pure black, hairline rules, one monospace face, one phosphor
+   accent, zero glow. Minimal supplies the flat layout; this file
+   swaps the palette and strips Minimal's cockpit atmospherics.
+   Loaded after every other stylesheet so it wins ties.
+   Tokens follow primitive (--t-*) -> semantic (--data-*, --min-*,
+   --surf-*, --edge-*, --ink-*). The theme customizer in
+   appearance.mjs overrides the semantic layer only.
+   ═══════════════════════════════════════════════════════════ */
+body.theme-terminal {
+  color-scheme: dark;
+
+  /* Primitives */
+  --t-black:  #000000;
+  --t-950:    #0a0a0a;
+  --t-900:    #111111;
+  --t-850:    #161616;
+  --t-800:    #1f1f1f;
+  --t-700:    #2b2b2b;
+  --t-600:    #3b3b3b;
+  --t-ink:    #e8e8e8;
+  --t-ink-2:  #b8b8b8;
+  --t-mute:   #6e6e6e;
+  --t-green:  #4ade80;
+  --t-green-rgb: 74, 222, 128;
+  --t-green-2:#22c55e;
+  --t-amber:  #fbbf24;
+  --t-red:    #f87171;
+  --t-sky:    #7dd3fc;
+  --t-violet: #c4b5fd;
+  --t-cyan:   #5eead4;
+  --t-pink:   #f9a8d4;
+  --t-mono:   'JetBrains Mono', 'Cascadia Code', Consolas, Menlo, monospace;
+
+  /* Semantic: functional hues */
+  --data-orange:    var(--t-green);
+  --data-orange2:   var(--t-green-2);
+  --data-yellow:    var(--t-amber);
+  --data-blue:      #a3a3a3;
+  --data-blue2:     var(--t-green);
+  --data-lightblue: var(--t-sky);
+  --data-purple:    var(--t-violet);
+  --data-teal:      var(--t-cyan);
+  --data-red:       var(--t-red);
+  --data-green:     var(--t-green);
+  --data-pink:      var(--t-pink);
+
+  /* Semantic: surfaces and ink */
+  --data-bg:        var(--t-black);
+  --data-bg2:       var(--t-950);
+  --data-text:      var(--t-ink);
+  --data-text-dim:  var(--t-mute);
+
+  --min-border:     var(--t-800);
+  --min-surface:    var(--t-950);
+  --min-surface2:   var(--t-900);
+  --min-surface3:   var(--t-850);
+  --min-text2:      var(--t-ink-2);
+  --min-on-accent:  #000000;
+  --min-avatar:     var(--t-800);
+  --min-input:      var(--t-black);
+  --min-scroll:     var(--t-700);
+  --min-scroll-hi:  var(--t-600);
+  --min-accent-rgb: var(--t-green-rgb);
+  --accent-rgb:     var(--min-accent-rgb);
+
+  --surf-card:   var(--t-950);
+  --surf-ctl:    var(--t-black);
+  --surf-ctl2:   var(--t-950);
+  --surf-ctl-hi: var(--t-900);
+  --surf-well:   var(--t-black);
+  --surf-bubble: var(--t-950);
+  --surf-media:  var(--t-black);
+  --surf-field:  var(--t-black);
+  --surf-deep:   var(--t-black);
+  --surf-sunken: var(--t-black);
+  --surf-raised: var(--t-900);
+  --surf-track:  var(--t-900);
+
+  --edge-0: var(--t-800);  --edge-black: var(--t-800); --edge-1: var(--t-800);
+  --edge-cool-1: var(--t-800); --edge-2: var(--t-800); --edge-3: var(--t-700);
+  --edge-4: var(--t-700);  --edge-cool-2: var(--t-700); --edge-5: var(--t-700);
+  --edge-deep: var(--t-800); --edge-deep-2: var(--t-800);
+
+  --ink-1: var(--t-ink);  --ink-2: var(--t-ink-2); --ink-3: var(--t-ink-2);
+  --ink-4: var(--t-mute); --ink-5: var(--t-mute);  --ink-6: var(--t-mute);
+
+  /* Geometry and type */
+  --radius-lg: 4px;
+  --radius-sm: 2px;
+  --font-main: var(--t-mono);
+  --font-mono: var(--t-mono);
+
+  background: var(--data-bg);
+  color: var(--data-text);
+  font-size: 13px;
+  letter-spacing: 0;
+}
+
+/* ── Strip Minimal's atmospherics: no wash, no glow, no brackets ── */
+body.theme-terminal::after { display: none; }
+body.theme-terminal .data-header { box-shadow: none; }
+body.theme-terminal .system-name { text-shadow: none; letter-spacing: 0.08em; }
+body.theme-terminal .system-name::before { content: '> '; color: var(--data-orange); }
+body.theme-terminal .panel::before,
+body.theme-terminal .panel::after,
+body.theme-terminal .panel-header::after { display: none; }
+body.theme-terminal .vital-value { text-shadow: none; }
+body.theme-terminal .alert-dot.green { box-shadow: none; animation: term-blink 1.6s steps(2, jump-none) infinite; }
+@keyframes term-blink { 50% { opacity: 0.35; } }
+body.theme-terminal .msd { --msd-accent-rgb: var(--min-accent-rgb); }
+body.theme-terminal .msd-stage { background: none; }
+body.theme-terminal .msd-topbar,
+body.theme-terminal .msd-label,
+body.theme-terminal .msd-stat span:last-child,
+body.theme-terminal .msd-value { font-family: var(--font-mono); }
+body.theme-terminal .msd-metric,
+body.theme-terminal .msd-close,
+body.theme-terminal .msd-alert { border-radius: var(--radius-sm); }
+
+/* ── Labels read like comments ── */
+body.theme-terminal .section-label {
+  border-left: none;
+  padding-left: 0;
+  letter-spacing: 0.1em;
+}
+body.theme-terminal .section-label::before { content: '// '; color: var(--min-scroll-hi); }
+body.theme-terminal .panel-title { letter-spacing: 0.08em; }
+
+/* ── Nav: plain rows, a single accent rail on the active one ── */
+body.theme-terminal .data-btn,
+body.theme-terminal .data-btn.orange,
+body.theme-terminal .data-btn.yellow,
+body.theme-terminal .data-btn.blue,
+body.theme-terminal .data-btn.purple,
+body.theme-terminal .data-btn.teal {
+  background: transparent;
+  border: 1px solid transparent;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  letter-spacing: 0.06em;
+  box-shadow: none;
+}
+body.theme-terminal .data-btn:hover {
+  background: var(--min-surface2);
+  border-color: transparent;
+  border-left-color: var(--min-scroll-hi);
+  box-shadow: none;
+}
+body.theme-terminal .data-btn.active {
+  background: var(--min-surface);
+  border-color: transparent;
+  border-left-color: var(--data-orange);
+  color: var(--data-orange);
+  box-shadow: none;
+}
+
+/* ── Chips and pills: square, outlined ── */
+body.theme-terminal .data-btn-sm,
+body.theme-terminal .pill,
+body.theme-terminal .settings-opt { border-radius: var(--radius-sm); }
+body.theme-terminal .settings-opt.active { box-shadow: none; color: var(--min-on-accent); }
+
+/* ── Chat: flat transcript blocks ── */
+body.theme-terminal .chat-message .bubble {
+  background: transparent;
+  border: 1px solid var(--min-border);
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  line-height: 1.6;
+}
+body.theme-terminal .chat-message.user .bubble {
+  background: var(--min-surface);
+  border-color: var(--min-border);
+  border-left: 2px solid var(--data-orange);
+}
+body.theme-terminal .chat-message .avatar { border-radius: var(--radius-sm); }
+body.theme-terminal .chat-message.data .avatar {
+  background: transparent;
+  border: 1px solid var(--data-orange);
+  color: var(--data-orange);
+}
+
+/* ── Inputs: hairline wells, accent caret, no focus halo ── */
+body.theme-terminal input,
+body.theme-terminal textarea,
+body.theme-terminal select { caret-color: var(--data-orange); }
+body.theme-terminal input:focus,
+body.theme-terminal textarea:focus,
+body.theme-terminal select:focus {
+  border-color: var(--data-orange);
+  box-shadow: none;
+}
+
+/* ── One accent only: quiet the amber readouts and colored rails ── */
+body.theme-terminal .stardate-value { color: var(--data-text); }
+body.theme-terminal .input-prefix { color: var(--data-orange); }
+body.theme-terminal .data-footer .footer-seg { background: var(--min-scroll); opacity: 1; }
+body.theme-terminal .footer-pill {
+  background: transparent;
+  border: 1px solid var(--min-border);
+  border-radius: var(--radius-sm);
+  color: var(--data-text-dim);
+  box-shadow: none;
+}
+body.theme-terminal .wake-toggle-btn.active {
+  color: var(--data-orange);
+  border-color: rgba(var(--accent-rgb), 0.5);
+  animation: none;
+}
+
+/* ── Settings: a hairline window, not a solid accent slab ── */
+body.theme-terminal .settings-frame {
+  border: 1px solid var(--min-border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 30px 90px -30px #000000;
+}
+body.theme-terminal .settings-head {
+  background: var(--data-bg);
+  color: var(--data-text);
+  border-bottom: 1px solid var(--min-border);
+}
+body.theme-terminal .settings-close {
+  background: transparent;
+  border: 1px solid var(--min-border);
+  border-radius: var(--radius-sm);
+  color: var(--data-text-dim);
+}
+body.theme-terminal .settings-close:hover { color: var(--data-text); border-color: var(--data-text-dim); }
+
+/* ── Scrollbars and selection ── */
+body.theme-terminal ::-webkit-scrollbar { width: 8px; height: 8px; }
+body.theme-terminal ::-webkit-scrollbar-thumb { border-radius: 0; border: 2px solid var(--data-bg); }
+body.theme-terminal ::selection { background: var(--data-orange); color: var(--min-on-accent); }
+
+/* ═══════════════════════════════════════════════════════════
+   THEME CUSTOMIZER — Settings > Appearance (every theme)
+   ═══════════════════════════════════════════════════════════ */
+.theme-custom {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px 16px;
+  margin: 4px 0 12px;
+}
+.theme-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 1px solid rgba(var(--accent-rgb), 0.18);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--data-text);
+}
+.theme-custom-row > label { flex: 1 1 auto; min-width: 0; }
+.theme-custom-row.is-custom > label::after { content: ' *'; color: var(--data-orange); }
+.theme-custom-row input[type="color"] {
+  flex: 0 0 auto;
+  width: 28px; height: 22px;
+  padding: 0;
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+  border-radius: 2px;
+  background: none;
+  cursor: pointer;
+}
+.theme-custom-row input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+.theme-custom-row input[type="color"]::-webkit-color-swatch { border: none; border-radius: 1px; }
+.theme-custom-row input.theme-custom-hex {
+  flex: 0 0 76px;
+  width: 76px;
+  padding: 3px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: lowercase;
+}
+.theme-custom-row select {
+  flex: 0 1 150px;
+  max-width: 150px;
+  padding: 3px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
