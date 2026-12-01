@@ -104,8 +104,9 @@ answers:
 | V-HEAVY | Extended thinking, noticeably slower |
 | MAX | The ceiling. Claude only; Codex tops out at V-HEAVY and clamps down to it |
 
-Effort applies to the Claude and Codex CLIs, which expose the dial. Gemini and local
-Ollama models have no equivalent, so the dropdown greys out when one is selected. Each
+Effort applies to the Claude and Codex CLIs, and to Gemini 4 Hydrogen (Low through
+Extra high). Local Ollama models have no equivalent, so the dropdown greys out when one
+is selected. Each
 pane keeps its own level, so a research window can sit at MAX while a scratch window
 stays on LIGHT. Set it on the main channel with no project loaded and it becomes the
 default for new panes, for scheduled jobs, and across restarts.
@@ -322,7 +323,7 @@ The page reads top to bottom:
 |----------|----------------|----------------|
 | **Claude Code** | Opus · Sonnet · Haiku · Fable | install Claude Code, run `claude`, sign in |
 | **Codex** (OpenAI) | GPT-6 Astra · Sol · Luna | `npm i -g @openai/codex`, then `codex login` |
-| **Gemini CLI** (Google) | Gemini 3 Auto | `npm i -g @google/gemini-cli`, then sign in |
+| **Gemini** (Google, via Antigravity CLI) | Gemini 4 Hydrogen (free tier) | official installer (`irm https://antigravity.google/cli/install.ps1 \| iex` on Windows, or type `install gemini` in a chat window), then `gemini login` with a personal Google account |
 | **Grok Build** (xAI) | Newest Grok your plan offers | official installer (`irm https://x.ai/cli/install.ps1 | iex` on Windows), then `grok login` (needs SuperGrok or X Premium+) |
 
 **Models stay current on their own.** Every time DATA starts it checks, for free, which models each brain can use: the newest Codex tiers your ChatGPT account lists, the real Claude version behind "latest" (shown as, for example, Opus 5.5 after your first message), the newest Grok your xAI account offers, and which local models are downloaded. A built-in local brain whose model is missing is pointed at one you actually have. The recommended local-model list is downloaded fresh from the DATA GitHub repo (the copy inside the app is used when you are offline), so new models show up without a new release. Nothing in this check costs anything.
@@ -340,7 +341,7 @@ dashboard.**
 ### Usage limits and failover
 
 Subscription plans come with usage limits. Claude has a 5-hour window and a weekly
-window, Codex has its own windows, and Gemini has a daily quota. When the model you
+window, Codex has its own windows, and Gemini's free tier has a weekly quota. When the model you
 are using runs out, DATA can hand the work to a second model so you are not left
 waiting for the reset.
 

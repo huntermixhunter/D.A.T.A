@@ -1309,6 +1309,20 @@ from model_capabilities import (
 )
 
 import provider_failover as _failover   # subscription usage meter + usage-limit failover
+import openrouter_free as _orf          # OpenRouter free backup (shared with LCARS)
+
+# Checked in order, like _load_env_files: the install folder's .env, then
+# the legacy hermes one. Re-read when a file changes, so a key added while
+# the bridge runs works without a restart.
+_OPENROUTER_ENV_FILES = (Path(__file__).parent.parent / ".env",
+                         Path.home() / "AppData" / "Local" / "hermes" / ".env")
+
+
+def _openrouter_key() -> str:
+    try:
+        return _orf.read_key(_OPENROUTER_ENV_FILES)
+    except Exception:
+        return ""
 
 _CODEX_CATALOG = read_codex_catalog()
 _CODEX_SOL_MODEL = codex_sol_model(_CODEX_CATALOG)
@@ -1395,12 +1409,20 @@ PROVIDERS = {
         "executables": ["codex", "codex.exe", "codex.cmd"],
         "install_hint": "npm i -g @openai/codex   (then run `codex login`)",
     },
+    # Google's Antigravity CLI (`agy`) on a free personal Google account. The
+    # id stays "gemini" so saved choices, failover settings and standing
+    # orders keep working; Gemini CLI itself stopped serving free sign-ins on
+    # 2026-06-18. Pinned to the free-tier model, Gemini 4 Hydrogen (Captain's
+    # call, 2026-11-29); the boot model refresh moves it to the newest
+    # Hydrogen generation `agy models` lists. See agy_cli.py.
     "gemini": {
-        "label":       "Gemini 3 Auto (Google, latest available)",
-        "model":       "auto-gemini-3",
+        "label":       "Gemini 4 Hydrogen (Google, free tier)",
+        "model":       "gemini-4-hydrogen-high",
+        "display":     "Gemini 4 Hydrogen",
         "kind":        "subprocess",
-        "executables": ["gemini", "gemini.exe", "gemini.cmd"],
-        "install_hint": "npm i -g @google/gemini-cli   (free tier on Google AI Studio)",
+        "executables": ["agy", "agy.exe"],
+        "install_hint": "Install the Antigravity CLI (type `install gemini` here), then `gemini login` "
+                        "with a personal Google account. Free tier.",
     },
     # xAI Grok Build CLI on a SuperGrok / X Premium+ subscription. "model" is
     # filled at boot by the model refresh from `grok models` (the account's own
@@ -1411,6 +1433,19 @@ PROVIDERS = {
         "kind":        "subprocess",
         "executables": ["grok", "grok.exe"],
         "install_hint": "Install Grok Build from https://x.ai/cli   (then run `grok login`)",
+    },
+    # OpenRouter's free router: one OpenAI-style endpoint that picks a free
+    # model able to call tools. Free, and always read-only here. Auto uses it
+    # after Gemini and before the local model. Logic in openrouter_free.py
+    # (shared with LCARS).
+    "openrouter": {
+        "label":       "OpenRouter Free (cloud backup, read-only)",
+        "model":       "openrouter/free",
+        "kind":        "openrouter",
+        "install_hint": "Free, no card: sign in at https://openrouter.ai then create a key at "
+                        "https://openrouter.ai/settings/keys and add a line OPENROUTER_API_KEY=<key> "
+                        "to the .env file in your DATA folder (picked up without a restart). Free "
+                        "endpoints may log or train on what they are sent.",
     },
     "ollama": {
         "label":       "Qwen2.5-Coder 7B (Local, Free)",
@@ -1624,6 +1659,11 @@ def _provider_executable(provider_id: str) -> str:
     # running process does not see until DATA restarts.
     if base_name == "grok":
         install_dirs.insert(0, _grok_home() / "bin")
+    # Antigravity's installer drops agy.exe in %LOCALAPPDATA%\agy\bin
+    # (~/.local/bin on macOS/Linux) and adds it to the USER PATH, which this
+    # already-running process does not see until DATA restarts.
+    if base_name == "agy":
+        install_dirs[:0] = _agy.install_dirs(home)
     for d in install_dirs:
         if not d.exists(): continue
         for suffix in (".exe", ".cmd", ".bat", ""):
@@ -1656,6 +1696,8 @@ def _provider_available(provider_id: str) -> bool:
     if kind == "http":
         # Ollama: just check the executable exists (we won't ping the daemon every page load)
         return bool(_provider_executable(provider_id))
+    if kind == "openrouter":
+        return bool(_openrouter_key())
     return False
 
 
@@ -1698,10 +1740,19 @@ def _grok_home() -> Path:
     return Path(os.environ.get("GROK_HOME") or (Path.home() / ".grok"))
 
 
+import agy_cli as _agy   # noqa: E402  (Antigravity CLI logic for the Gemini brain)
+
+# Antigravity keeps its Google sign-in in the OS keyring (Windows Credential
+# Manager, macOS Keychain, Secret Service), so there is no credential file to
+# read. DATA records the last PROVEN state instead: a successful `agy models`
+# listing or chat turn means signed in; "Authentication required" means not.
+# The file holds only {signed_in, checked, source}: no token, no account.
+_AGY_SESSION_FILE = PROJECT_DIR / "agy_session.json"
+
 _CLI_CRED_FILES = {
     "claude-cli": Path.home() / ".claude" / ".credentials.json",
     "codex":      Path.home() / ".codex" / "auth.json",
-    "gemini":     Path.home() / ".gemini" / "oauth_creds.json",
+    "gemini":     _AGY_SESSION_FILE,
     "grok":       _grok_home() / "auth.json",
 }
 
@@ -1774,18 +1825,106 @@ def _codex_cli_authenticated() -> bool:
     return False
 
 
-def _gemini_cli_authenticated() -> bool:
-    """True if the Gemini CLI is signed in. Gemini writes OAuth creds to
-    ~/.gemini/oauth_creds.json on sign-in."""
+def _agy_session_state() -> dict:
+    """{signed_in, checked, source} from the last proven Antigravity check,
+    or {} when DATA has never checked on this machine."""
     try:
-        cred = Path.home() / ".gemini" / "oauth_creds.json"
-        if cred.is_file():
-            data = json.loads(cred.read_text(encoding="utf-8", errors="replace"))
-            if data.get("access_token") or data.get("refresh_token"):
-                return True
-    except Exception:
-        pass
-    return False
+        data = json.loads(_AGY_SESSION_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and "signed_in" in data else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_agy_session_lock = threading.Lock()
+
+
+def _agy_record_session(signed_in: bool, source: str) -> None:
+    """Persist a proven sign-in state. Rewrites the file only when the state
+    flips or the last write is over an hour old, so busy chats do not touch
+    the disk every turn. A rewrite changes the file mtime, which busts the
+    cached auth probe (see _CLI_CRED_FILES). The probe, a turn and the login
+    watcher can all record at once, so writes are serialised and each uses
+    its own temp file (a shared one can fail os.replace on Windows)."""
+    with _agy_session_lock:
+        prev = _agy_session_state()
+        now = int(time.time())
+        if prev.get("signed_in") == bool(signed_in) and now - int(prev.get("checked") or 0) < 3600:
+            return
+        tmp = _AGY_SESSION_FILE.with_name(
+            f"{_AGY_SESSION_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps({"signed_in": bool(signed_in), "checked": now,
+                                       "source": source}), encoding="utf-8")
+            os.replace(tmp, _AGY_SESSION_FILE)
+        except OSError as e:
+            log.warning(f"[AGY] could not record sign-in state: {e}")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    if prev.get("signed_in") != bool(signed_in):
+        log.info(f"[AGY] sign-in state -> {'signed in' if signed_in else 'signed out'} ({source})")
+
+
+def _agy_child_env() -> dict:
+    return _agy.child_env()
+
+
+def _agy_probe_and_record(source: str = "models"):
+    """Run the free `agy models` listing, record what it proves, and keep the
+    listed models for the Hydrogen pick. Returns True/False, or None when the
+    answer is unknown (offline, timeout)."""
+    exe = _provider_executable("gemini")
+    if not exe:
+        return None
+    slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
+    if signed_in is not None:
+        _agy_record_session(signed_in, source)
+    if slugs:
+        _MODEL_REFRESH.set("gemini", {"models": slugs, "checked": int(time.time())})
+        _apply_gemini_models(slugs)
+        _refresh_connector_models()
+        _MODEL_REFRESH.save()
+    elif err:
+        log.info(f"[AGY] models check: {err[:160]}")
+    return signed_in
+
+
+_agy_probe_lock = threading.Lock()
+_agy_probe_last = 0.0
+
+
+def _agy_probe_async() -> None:
+    """Start a background `agy models` check, at most one every two minutes.
+    Used when DATA has no recorded state yet, so a page load never waits on
+    a subprocess."""
+    global _agy_probe_last
+    if time.time() - _agy_probe_last < 120 or not _agy_probe_lock.acquire(blocking=False):
+        return
+    _agy_probe_last = time.time()
+
+    def _run():
+        try:
+            _agy_probe_and_record("startup")
+        except Exception as e:
+            log.warning(f"[AGY] background sign-in check failed: {e}")
+        finally:
+            _agy_probe_lock.release()
+    threading.Thread(target=_run, daemon=True, name="agy-probe").start()
+
+
+def _gemini_cli_authenticated() -> bool:
+    """True if the Antigravity CLI (DATA's Gemini brain) is signed in, from
+    the last proven state (see _AGY_SESSION_FILE). A saved setting that moves
+    agy onto API-key billing reads as NOT signed in, on purpose: DATA runs
+    Gemini on the free Google sign-in only."""
+    if _agy.settings_problem():
+        return False
+    state = _agy_session_state()
+    if not state:
+        _agy_probe_async()
+        return False
+    return bool(state.get("signed_in"))
 
 
 _GROK_TOKEN_KEYS = ("access_token", "refresh_token", "id_token", "accesstoken", "refreshtoken")
@@ -2004,6 +2143,11 @@ def _cli_logged_in(family: str):
     pid = cli_console.FAMILIES.get(family, {}).get("provider", "")
     exe = _provider_executable(pid) if pid else ""
     _bust_auth_cache()
+    if exe and family == "gemini":
+        ok = _agy_probe_and_record("console")
+        _bust_auth_cache()
+        if ok is not None:
+            return ok and not _agy.settings_problem()
     if exe and family in ("claude", "codex"):
         argv = [exe, "auth", "status", "--json"] if family == "claude" else [exe, "login", "status"]
         try:
@@ -2081,10 +2225,13 @@ CONNECTOR_CATALOG = [
      "login_cmd": "codex login",
      "blurb": "GPT-6 models through your ChatGPT subscription.",
      "provider_ids": ["codex", "codex-sol", "codex-luna", "codex-mini"]},
-    {"id": "gemini", "name": "Gemini CLI (Google)", "models": "Gemini 3 Auto (3.1 Pro when available)",
-     "install_cmd": "npm i -g @google/gemini-cli", "install_url": "https://github.com/google-gemini/gemini-cli",
-     "login_cmd": "gemini  (then sign in)",
-     "blurb": "Google Gemini 3 auto routing through Gemini CLI; free tier available.",
+    {"id": "gemini", "name": "Antigravity CLI (Google Gemini)", "models": "Gemini 4 Hydrogen (free tier)",
+     # Google's official installer script, per OS. The exact string is the
+     # only Antigravity command /llm/install will run.
+     "install_cmd": _agy.install_shell_cmd(), "install_url": _agy.DOCS_URL,
+     "login_cmd": "gemini login",
+     "blurb": "Google's Gemini 4 Hydrogen through the Antigravity CLI. Free with a personal "
+              "Google account; DATA never uses a paid Gemini API key or AI credits.",
      "provider_ids": ["gemini"]},
     {"id": "grok", "name": "Grok Build (xAI)", "models": "Latest Grok (list loads after sign-in)",
      # Not an npm package: xAI's official installer script, per OS. The exact
@@ -2418,6 +2565,18 @@ def _apply_grok_models(ids: list, default: str) -> None:
         p["display"] = _mrefresh.grok_label(newest)
 
 
+def _apply_gemini_models(slugs: list) -> None:
+    """Point the Gemini brain at the newest Hydrogen generation the account
+    lists. Hydrogen only, never Neon/Carbon/Orchestrator (free tier only)."""
+    p = PROVIDERS.get("gemini")
+    if not p:
+        return
+    pick = _agy.pick_hydrogen(slugs) or _agy.DEFAULT_MODEL
+    p["model"] = pick
+    p["label"] = f"{_agy.label(pick)} (Google, free tier)"
+    p["display"] = _agy.label(pick)
+
+
 def _refresh_connector_models() -> None:
     """Rebuild the 'models' line on each AI Connectors card from live data."""
     for c in CONNECTOR_CATALOG:
@@ -2441,6 +2600,8 @@ def _refresh_connector_models() -> None:
                 c["models"] = f"{_mrefresh.grok_label(newest)}{extra}"
             else:
                 c["models"] = "Latest Grok (list loads after sign-in)"
+        elif c["id"] == "gemini":
+            c["models"] = f"{_agy.label(PROVIDERS.get('gemini', {}).get('model', ''))} (free tier)"
 
 
 def _model_refresh_summary() -> dict:
@@ -2451,6 +2612,28 @@ def _model_refresh_summary() -> dict:
             "brains": {pid: PROVIDERS[pid].get("model", "") for pid in
                        ("claude-cli", "codex", "codex-sol", "codex-luna", "gemini", "grok",
                         "ollama", "ollama-small") if pid in PROVIDERS}}
+
+
+def _refresh_gemini_slot(network: bool, errors: dict) -> str:
+    """Gemini (Antigravity) part of a refresh pass. The free model listing
+    doubles as the sign-in check, because agy keeps its session in the OS
+    keyring. Updates `errors` in place; returns a change line or ''."""
+    gm = _MODEL_REFRESH.get("gemini", {}) or {}
+    exe = _provider_executable("gemini") if network else ""
+    if exe:
+        slugs, signed_in, err = _agy.list_models(exe, env=_agy_child_env())
+        if signed_in is not None:
+            _agy_record_session(signed_in, "models")
+        if slugs:
+            gm = {"models": slugs, "checked": int(time.time())}
+            _MODEL_REFRESH.set("gemini", gm)
+            errors.pop("gemini", None)
+        else:
+            errors["gemini"] = err
+    before = PROVIDERS.get("gemini", {}).get("model", "")
+    _apply_gemini_models(gm.get("models") or [])
+    after = PROVIDERS.get("gemini", {}).get("model", "")
+    return f"gemini: {before} -> {after}" if after != before else ""
 
 
 def _run_model_refresh(network: bool) -> dict:
@@ -2503,6 +2686,10 @@ def _run_model_refresh(network: bool) -> dict:
         after = PROVIDERS.get("grok", {}).get("model", "")
         if after and after != before:
             changes.append(f"grok: {before or '(CLI default)'} -> {after}")
+
+        gemini_change = _refresh_gemini_slot(network, errors)
+        if gemini_change:
+            changes.append(gemini_change)
 
         _refresh_connector_models()
         now = int(time.time())
@@ -4326,7 +4513,7 @@ def _load_soul(mode: str = "api") -> str:
         f"Search broadly, then present the distinct threads for the user to pick.\n\n"
         f"**CLI-mode escape hatch**: if no `search_history` tool is registered in your "
         f"current toolset (i.e. you are running through the Claude Code CLI, Codex CLI, or "
-        f"Gemini CLI), curl the bridge endpoint instead via your built-in shell tool:\n"
+        f"Antigravity CLI), curl the bridge endpoint instead via your built-in shell tool:\n"
         f"  `curl -s \"http://localhost:{PORT}/search-history?query=YOUR+TERMS&k=5&scope=current\"`\n"
         f"Same code path, plain-text response. Use `scope=all` to search every pane.\n\n"
         f"## YOUTUBE — uploading and editing videos (MULTI-ACCOUNT)\n"
@@ -4343,7 +4530,7 @@ def _load_soul(mode: str = "api") -> str:
         f"**Quota cost**: upload = 1,600 units (~6/day max at default quota); "
         f"update + thumbnail = 50 units each. Don't upload speculatively.\n\n"
         f"**CLI-mode escape hatch for YouTube**: if you are running through the "
-        f"Claude Code CLI / Codex CLI / Gemini CLI and these tools aren't in your "
+        f"Claude Code CLI / Codex CLI / Antigravity CLI and these tools aren't in your "
         f"toolset, curl the bridge endpoints instead via your built-in shell tool. "
         f"All accept JSON bodies; results come back as plain text. Use single-quotes "
         f"on the outside and escape inner double-quotes if your shell needs it:\n"
@@ -5154,43 +5341,250 @@ TOOLS.append({
 
 # ── Tool executors ────────────────────────────────────────
 
+def _ws_clean(s: str) -> str:
+    """Strip tags and unescape entities from a scraped HTML fragment."""
+    s = re.sub(r"<[^>]+>", "", s)
+    return re.sub(r"\s+", " ", html_module.unescape(s)).strip()
+
+
+def _ws_fetch(url: str, timeout: int = 15) -> str:
+    """GET a search endpoint with a browser-shaped header set."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _ws_unwrap_bing(href: str) -> str:
+    """Bing wraps every result in a bing.com/ck/a redirect; recover the real URL."""
+    href = html_module.unescape(href or "")
+    if "bing.com/ck/a" not in href:
+        return href
+    try:
+        enc = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("u", [""])[0]
+        if enc.startswith("a1"):
+            b64 = enc[2:]
+            b64 += "=" * (-len(b64) % 4)
+            return base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return href
+
+
+def _ws_bing(query: str, limit: int) -> list:
+    """Primary backend. Returns [(title, url, snippet), ...]."""
+    raw = _ws_fetch("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
+                    + "&setlang=en&count=" + str(max(limit, 10)))
+    out = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', raw, re.DOTALL)[:limit]:
+        t = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.DOTALL)
+        u = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"', block, re.DOTALL)
+        s = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        title = _ws_clean(t.group(1)) if t else ""
+        url   = _ws_unwrap_bing(u.group(1)) if u else ""
+        snip  = _ws_clean(s.group(1)) if s else ""
+        if title or url:
+            out.append((title, url, snip))
+    return out
+
+
+def _ws_duckduckgo(query: str, limit: int) -> list:
+    """Fallback backend. DDG blocks datacenter and many residential IPs with a
+    challenge page that parses to zero results; kept because it costs nothing
+    to try and recovers automatically if the block lifts."""
+    raw = _ws_fetch("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query) + "&kl=us-en")
+    titles   = re.findall(r'class="result__a"[^>]*>(.*?)</a>', raw, re.DOTALL)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', raw, re.DOTALL)
+    urls     = re.findall(r'class="result__url"[^>]*>(.*?)</span>', raw, re.DOTALL)
+    out = []
+    for i, t in enumerate(titles[:limit]):
+        out.append((_ws_clean(t),
+                    _ws_clean(urls[i]) if i < len(urls) else "",
+                    _ws_clean(snippets[i]) if i < len(snippets) else ""))
+    return out
+
+
+def _ws_lite_ddg(query: str, limit: int) -> list:
+    """Second fallback: the DDG lite table layout, which uses different markup."""
+    raw = _ws_fetch("https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus(query))
+    out = []
+    for m in re.finditer(r'<a[^>]+class="result-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw, re.DOTALL):
+        out.append((_ws_clean(m.group(2)), html_module.unescape(m.group(1)), ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _ws_snip(text, limit: int = 300) -> str:
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _ws_post_json(url: str, payload: dict, key: str, timeout: int = 20) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+        "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _ws_ollama(query: str, limit: int) -> list:
+    """Ollama's hosted web search. Free tier with a free ollama.com account;
+    used only when OLLAMA_API_KEY is set (see docs.ollama.com/web-search)."""
+    data = _ws_post_json("https://ollama.com/api/web_search",
+                         {"query": query, "max_results": max(1, min(limit, 10))},
+                         os.environ.get("OLLAMA_API_KEY", "").strip())
+    return [(str(r.get("title") or ""), str(r.get("url") or ""), _ws_snip(r.get("content")))
+            for r in (data.get("results") or [])[:limit] if isinstance(r, dict)]
+
+
+def _ws_tavily(query: str, limit: int) -> list:
+    """Tavily search. The free key gives 1,000 searches a month with no card and
+    simply stops when they run out; a basic search costs one credit. Used only
+    when TAVILY_API_KEY is set."""
+    data = _ws_post_json("https://api.tavily.com/search",
+                         {"query": query, "max_results": max(1, min(limit, 10)),
+                          "search_depth": "basic"},
+                         os.environ.get("TAVILY_API_KEY", "").strip())
+    return [(str(r.get("title") or ""), str(r.get("url") or ""), _ws_snip(r.get("content")))
+            for r in (data.get("results") or [])[:limit] if isinstance(r, dict)]
+
+
+def _ws_wikipedia(query: str, limit: int) -> list:
+    """Wikipedia's search API: free, keyless and never bot-blocked, but it only
+    knows encyclopedia articles. The last resort when the web engines fail."""
+    url = ("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
+           "&utf8=1&srlimit=" + str(max(1, min(limit, 10))) + "&srsearch="
+           + urllib.parse.quote_plus(query))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "DATA-dashboard/1.0 (https://github.com/huntermixhunter/D.A.T.A)",
+        "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    out = []
+    for r in ((data.get("query") or {}).get("search") or [])[:limit]:
+        title = str(r.get("title") or "")
+        out.append((title, "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                    _ws_clean(str(r.get("snippet") or ""))))
+    return out
+
+
+# ── Relevance guard ─────────────────────────────────────────────────────────
+# Bing and DuckDuckGo now answer automated requests from home connections with a
+# bot challenge (DDG) or a degraded page of popular results that match one word
+# at most (Bing: "Kalimpong monastery guest house" returned Vampire Weekend
+# pages; "python asyncio gather vs wait" returned python.org's home page).
+# Measured 2026-11-29 with both urllib and curl. A small model handed those
+# rows treats them as real and invents the rest, so rows that do not match the
+# query are rejected like a failed backend.
+_WS_STOPWORDS = frozenset(
+    "the and for with from that this what which who whom whose when where why how are was "
+    "were has have had not but you your our their its can could should would will best top "
+    "near about into over under than then them they some any all more most less vs versus "
+    "site com www http https org net".split())
+
+
+def _ws_terms(query: str) -> list:
+    q = re.sub(r"\b\w+:\S+", " ", (query or "").lower())       # drop site:, filetype: and the like
+    seen = []
+    for t in re.findall(r"[a-z0-9][a-z0-9+#.\-]*[a-z0-9+#]|[a-z0-9]", q):
+        if len(t) >= 3 and t not in _WS_STOPWORDS and t not in seen:
+            seen.append(t)
+    return seen
+
+
+def _ws_relevant(query: str, rows: list) -> bool:
+    """True when at least one row mentions enough of the query's key terms in
+    its title or snippet: one of one or two terms, otherwise half of them."""
+    terms = _ws_terms(query)
+    if not terms:
+        return True
+    need = 1 if len(terms) <= 2 else (len(terms) + 1) // 2
+    for title, _url, snip in rows:
+        hay = f"{title} {snip}".lower()
+        if sum(1 for t in terms if t in hay) >= need:
+            return True
+    return False
+
+
+def _web_search_backends() -> list:
+    """Ordered (name, backend, keyed) chain; the first relevant answer wins.
+    Keyed APIs lead when their free key is set, because the keyless scrapes are
+    often blocked. Wikipedia is last: real, but encyclopedic."""
+    chain = []
+    if os.environ.get("OLLAMA_API_KEY", "").strip():
+        chain.append(("Ollama web search", _ws_ollama, True))
+    if os.environ.get("TAVILY_API_KEY", "").strip():
+        chain.append(("Tavily", _ws_tavily, True))
+    chain += [("Bing", _ws_bing, False), ("DuckDuckGo", _ws_duckduckgo, False),
+              ("DuckDuckGo Lite", _ws_lite_ddg, False), ("Wikipedia", _ws_wikipedia, False)]
+    return chain
+
+
 def tool_web_search(query: str) -> str:
-    """DuckDuckGo search — no API key required."""
+    """Web search with an automatic backend chain.
+
+    Returns results from the first backend whose rows match the query, or an
+    explicit TOOL FAILURE string. The failure wording matters: the old code
+    returned "No results found." whenever the scrape broke, which a model reads
+    as "that thing does not exist, try a different query", so it reworded the
+    same dead search until it burned the whole tool-round budget. A failure,
+    including a page of unrelated rows, must be reported as a failure.
+    """
+    attempted = []
+    chain = _web_search_backends()
+    for idx, (name, backend, keyed) in enumerate(chain):
+        try:
+            rows = backend(query, 6)
+        except Exception as e:
+            attempted.append(f"{name} ({type(e).__name__})")
+            log.warning(f"[WEB_SEARCH] backend {name} errored: {e}")
+            continue
+        if not rows:
+            attempted.append(f"{name} (0 results)")
+            continue
+        # A keyed search API ranks by meaning, so it is trusted as is; the
+        # scraped engines must prove their rows are about the query.
+        if not keyed and not _ws_relevant(query, rows):
+            attempted.append(f"{name} (unrelated results)")
+            log.warning(f"[WEB_SEARCH] {name} rows did not match {query!r}; first: {rows[0][0][:80]!r}")
+            continue
+        if idx:
+            log.info(f"[WEB_SEARCH] served by fallback backend {name}")
+        out = []
+        _nl = chr(10)
+        if name == "Wikipedia":
+            out.append("Source: Wikipedia search only (encyclopedia articles). General web "
+                       "search returned nothing usable, so do not treat this as a full web search.")
+        for i, (title, url, snip) in enumerate(rows, 1):
+            row = "{}. {}".format(i, title) + _nl + "   " + url
+            if snip:
+                row += _nl + "   " + snip
+            out.append(row)
+        return (_nl + _nl).join(out)
+
+    log.warning(f"[WEB_SEARCH] every backend failed for {query!r}: {attempted}")
+    return ("TOOL FAILURE: web_search found no usable results "
+            f"({', '.join(attempted)}). The search engines are blocking or degrading "
+            "automated requests, so this is NOT a statement that the topic has no "
+            "results. Rewording this query will not help. Either use web_extract on a "
+            "known URL, or tell the user that web search is not working right now "
+            "and answer only from what you know for certain, labeled as unverified.")
+
+
+def tool_web_extract(url: str, opener=None) -> str:
+    """Fetch a URL and return readable text (strips HTML tags). `opener` lets
+    a caller supply its own urllib opener (the OpenRouter backup passes one
+    that refuses redirects to private addresses)."""
     try:
-        encoded = urllib.parse.quote_plus(query)
-        url = f"https://html.duckduckgo.com/html/?q={encoded}&kl=us-en"
         req = urllib.request.Request(url, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         })
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
-
-        # Extract result snippets
-        titles   = re.findall(r'class="result__a"[^>]*>(.*?)</a>', raw, re.DOTALL)
-        snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', raw, re.DOTALL)
-        urls     = re.findall(r'class="result__url"[^>]*>(.*?)</span>', raw, re.DOTALL)
-
-        def clean(s):
-            s = re.sub(r'<[^>]+>', '', s)
-            return html_module.unescape(s).strip()
-
-        results = []
-        for i, (t, s) in enumerate(zip(titles[:6], snippets[:6])):
-            u = clean(urls[i]) if i < len(urls) else ""
-            results.append(f"{i+1}. {clean(t)}\n   {u}\n   {clean(s)}")
-
-        return "\n\n".join(results) if results else "No results found."
-    except Exception as e:
-        return f"Search error: {e}"
-
-
-def tool_web_extract(url: str) -> str:
-    """Fetch a URL and return readable text (strips HTML tags)."""
-    try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        })
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with (opener.open if opener is not None else urllib.request.urlopen)(req, timeout=15) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
 
         # Strip scripts, styles, nav boilerplate
@@ -8131,7 +8525,9 @@ def _recent_conversation_block(history=None) -> str:
             asks += 1
         else:
             limit = HISTORY_LAST_REPLY if replies == 0 else HISTORY_OLDER_REPLY
-            line = "Data: " + _history_clip_tail(m["content"], limit)
+            who = ("OpenRouter free backup model (unverified, not Data)"
+                   if m.get("source") == "openrouter" else "Data")
+            line = f"{who}: " + _history_clip_tail(m["content"], limit)
             replies += 1
         if picked and used + len(line) > HISTORY_CHAR_BUDGET:
             break
@@ -8452,9 +8848,11 @@ def _router_log(limit: int = 50) -> list:
 
 
 # ── Auto candidates (Task A3) ───────────────────────────────────────────────
-# Spend class per family. Auto only ever uses subscription or local models;
-# anything metered or unknown is never a candidate.
-SPEND_CLASS = {"claude": "subscription", "codex": "subscription", "ollama": "local"}
+# Spend class per family. Auto only ever uses subscription, free, or local
+# models; anything metered or unknown is never a candidate. "free" models are
+# backups: Auto uses them only when no subscription model can answer.
+SPEND_CLASS = {"claude": "subscription", "codex": "subscription", "gemini": "free",
+               "openrouter": "free", "ollama": "local"}
 # Pinned versions and legacy duplicates stay out of Auto: it uses the latest
 # alias of each tier, so a pinned model is only used when picked by hand.
 _AUTO_EXCLUDED = {
@@ -8462,7 +8860,50 @@ _AUTO_EXCLUDED = {
     "claude-cli-opus-48": "pinned version (Auto uses the latest Opus)",
     "codex-mini": "older duplicate of the fast ChatGPT model",
 }
-_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "ollama": "Local model"}
+_FAMILY_LABEL = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "openrouter": "OpenRouter",
+                 "ollama": "Local model"}
+# Free backups that are full agents (they can edit files and run commands), so
+# they get every tool when the work needs the strongest model. Local models
+# always run read-only.
+_AUTO_BACKUP_ACTS = {"gemini"}
+# Backup order inside the router's backup pass (lower first). Free cloud tiers
+# always come before local models; among local models, the stronger first.
+# Gemini leads the cloud tiers because it can act; OpenRouter is read-only.
+_AUTO_BACKUP_RANK = {"gemini": 0, "openrouter": 1, "ollama": 1, "ollama-small": 2}
+# Auto never hands a turn to a Gemini that will only reply "please sign in".
+# A signed-out record older than this is re-checked in the background with
+# the free model listing, so a sign-in from the terminal is picked up.
+_AGY_SIGNOUT_HOLD = 30 * 60
+_agy_auto_probe = {"ts": 0.0}
+_auto_avail_cache: dict = {}          # pid -> (ts, installed)
+
+
+def _agy_signed_out_for_auto() -> bool:
+    """True when the last proven Antigravity state is signed out (see
+    _AGY_SESSION_FILE). Never blocks: a stale record starts a background
+    re-check and this turn skips Gemini."""
+    st = _agy_session_state()
+    if st.get("signed_in") is not False:
+        return False
+    now = time.time()
+    if (now - float(st.get("checked") or 0) > _AGY_SIGNOUT_HOLD
+            and now - _agy_auto_probe["ts"] > _AGY_SIGNOUT_HOLD):
+        _agy_auto_probe["ts"] = now
+        threading.Thread(target=lambda: _agy_probe_and_record("auto"), daemon=True,
+                         name="agy-auto-probe").start()
+    return True
+
+
+def _auto_installed(pid: str) -> bool:
+    """_provider_available, cached for 60 s: a missing CLI can cost a `where`
+    lookup, and Auto asks on every turn."""
+    now = time.time()
+    hit = _auto_avail_cache.get(pid)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    ok = _provider_available(pid)
+    _auto_avail_cache[pid] = (now, ok)
+    return ok
 
 
 def _codex_auth_mode() -> str:
@@ -8529,10 +8970,15 @@ def _auto_candidates(snap: dict | None = None) -> list:
     for pid, cfg in PROVIDERS.items():
         tier = _auto_router.provider_tier(pid)
         fam = _auto_router.provider_family(pid)
+        spend = SPEND_CLASS.get(fam, "unknown")
         c = {"pid": pid, "label": cfg.get("label", pid), "family": fam, "tier": tier,
              "eligible": False, "why_not": "", "vision": pid in _MULTIMODAL_PROVIDERS,
-             "local": fam == "ollama", "read_only_ok": fam in ("claude", "ollama"),
-             "headroom_pct": None, "cost_rank": 0, "spend_class": SPEND_CLASS.get(fam, "unknown")}
+             "local": fam == "ollama",
+             "read_only_ok": fam in ("claude", "gemini", "openrouter", "ollama"),
+             "headroom_pct": None, "cost_rank": 0, "spend_class": spend,
+             "reserve": spend == "free", "acts": pid in _AUTO_BACKUP_ACTS,
+             "backup_rank": _AUTO_BACKUP_RANK.get(pid, 3 if fam == "ollama" else 9),
+             "limited": False}
         why = None
         if tier is None:
             why = "not rated for Auto"
@@ -8540,10 +8986,19 @@ def _auto_candidates(snap: dict | None = None) -> list:
             why = _AUTO_EXCLUDED[pid]
         elif fam not in SPEND_CLASS:
             why = "not in the Auto pool"
-        elif not _provider_available(pid):
+        elif fam == "openrouter" and not _openrouter_key():
+            why = ("no OpenRouter key yet (free, no card: create one at openrouter.ai and add "
+                   "OPENROUTER_API_KEY to the .env file in your DATA folder)")
+        elif fam == "openrouter" and _openrouter_hold():
+            why = _openrouter_hold()
+        elif not _auto_installed(pid):
             why = "not installed"
         elif fam == "codex" and _codex_auth_mode() != "chatgpt":
             why = "ChatGPT is not signed in with a subscription"
+        elif fam == "gemini" and _agy.settings_problem():
+            why = "Antigravity is set to bill an API key, so Auto will not use it"
+        elif fam == "gemini" and _agy_signed_out_for_auto():
+            why = "Gemini is signed out (type `gemini login` in a chat)"
         elif fam == "ollama" and "cloud" in str(cfg.get("model", "")).lower():
             why = "cloud model"
         elif fam == "ollama" and cfg.get("model") not in (_ollama_installed_models() or set()):
@@ -8552,12 +9007,14 @@ def _auto_candidates(snap: dict | None = None) -> list:
             try:
                 if _failover.limited_until(fam):
                     why = f"{_FAMILY_LABEL.get(fam, fam)} is at its usage limit"
+                    c["limited"] = True
             except Exception:
                 pass
             m = snap.get(fam) if isinstance(snap.get(fam), dict) else None
             if m is not None:
                 if not why and m.get("blocked_reason"):
                     why = m["blocked_reason"]
+                    c["limited"] = "signed out" not in why
                 pcts = [w.get("pct", 0) for w in m.get("windows") or [] if w.get("live")]
                 if pcts:
                     c["headroom_pct"] = max(0, 100 - max(pcts))
@@ -8824,6 +9281,40 @@ def _route_effort(rec: dict, pid: str, tier: str, d, settings: dict, retry: bool
     return effective_effort(_current_effort(), levels), auto and len(levels) > 1
 
 
+def _auto_tools_for(pid: str, tier: str, min_tier: str, backup: bool) -> tuple:
+    """(read_only, work_tier) for an Auto pick. Below the top tier a turn runs
+    read-only (Task A6). A free backup that is a full agent stands in for the
+    strongest model when the work needs it, so it gets every tool then; a
+    local model is always read-only. work_tier drives the retry rules."""
+    TOP = _auto_router.TOP
+    if backup:
+        if pid in _AUTO_BACKUP_ACTS and min_tier == TOP:
+            return False, TOP
+        return True, tier
+    return tier != TOP, tier
+
+
+def _route_announce(rec: dict, pid: str, tier: str, reason: str, reason_text: str, category: str,
+                    read_only: bool, fallback, effort: str, effort_auto: bool, settings: dict,
+                    limited_family: str = "", sse=None) -> None:
+    """Send the `route` event that drives the Auto badge on this reply."""
+    if sse is None:
+        return
+    label, why = _auto_router.reason_copy(reason, limited_family or "")
+    try:
+        sse("route", json.dumps({
+            "turn_id": rec["turn_id"], "tier": tier,
+            "tier_name": _auto_router.TIER_NAMES.get(tier, tier),
+            "provider": pid, "model_label": PROVIDERS.get(pid, {}).get("label", pid),
+            "family": _auto_router.provider_family(pid), "reason": reason,
+            "reason_label": label, "reason_text": reason_text or why,
+            "category": category, "read_only": read_only, "fallback": fallback,
+            "effort": effort, "effort_auto": effort_auto,
+            "show_model_names": bool(settings.get("show_model_names"))}))
+    except Exception:
+        pass
+
+
 def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str | None = None,
                 escalated: bool = False) -> str:
     """Decide the model for an Auto turn, record it on the routing record,
@@ -8859,7 +9350,8 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
         d = _auto_router.decide(ctx, _auto_candidates())
         pid = d.provider_id if d.provider_id in PROVIDERS else fallback_pid
         tier = d.tier if pid == d.provider_id else (_auto_router.provider_tier(pid) or _auto_router.TOP)
-        read_only = tier != _auto_router.TOP
+        backup = bool(d.backup and pid == d.provider_id)
+        read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, backup)
         if escalated and d.reason_code == "redo":
             d.reason_code = "escalated"
             d.reason_text = _auto_router.reason_copy("escalated")[1]
@@ -8869,25 +9361,17 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
                    triage_used=d.triage_used, triage_result=d.triage, sticky=d.sticky,
                    fallback=d.fallback, cache_warm=d.cache_warm, bias=d.bias, router_version=d.router_version,
                    catalog_version=d.catalog_version, decided_ms=d.decided_ms, read_only=read_only)
-        rec["_auto_tier"] = tier
+        rec["_auto_tier"] = work_tier
+        # A read-only backup (OpenRouter, local) has nothing stronger to hand a
+        # retry to, and an OpenRouter retry spends free requests for nothing.
+        rec["_no_retry"] = backup and _auto_router.provider_family(pid) in ("ollama", "openrouter")
         effort, effort_auto = _route_effort(rec, pid, tier, d, settings, min_tier is not None)
         rec.update(effort=effort, effort_auto=effort_auto)
         ms = getattr(_route_ctx, "marker_state", None)
         if isinstance(ms, dict):
             ms["read_only"] = read_only
-        label, why = _auto_router.reason_copy(d.reason_code, d.limited_family or "")
-        try:
-            sse("route", json.dumps({
-                "turn_id": rec["turn_id"], "tier": tier,
-                "tier_name": _auto_router.TIER_NAMES.get(tier, tier),
-                "provider": pid, "model_label": PROVIDERS.get(pid, {}).get("label", pid),
-                "family": _auto_router.provider_family(pid), "reason": d.reason_code,
-                "reason_label": label, "reason_text": d.reason_text or why,
-                "category": d.category, "read_only": read_only, "fallback": d.fallback,
-                "effort": effort, "effort_auto": effort_auto,
-                "show_model_names": bool(settings.get("show_model_names"))}))
-        except Exception:
-            pass
+        _route_announce(rec, pid, tier, d.reason_code, d.reason_text, d.category, read_only,
+                        d.fallback, effort, effort_auto, settings, d.limited_family or "", sse)
         log.info(f"[ROUTER] auto -> {pid} tier={tier} reason={d.reason_code} "
                  f"category={d.category} effort={effort or '(default)'}"
                  f"{' auto' if effort_auto else ''} read_only={read_only} ms={d.decided_ms}")
@@ -8897,6 +9381,71 @@ def _route_auto(rec: dict, message: str, project_path: str, sse, min_tier: str |
         rec.update(route_mode="auto", auto_chosen=False, route_reason="fallback_default",
                    fallback="fallback_default", read_only=False)
         return fallback_pid
+
+
+# ── Auto handoff chain (router 1.3.0) ───────────────────────────────────────
+# When an Auto turn's model runs out partway through, provider_failover asks
+# _auto_handoff_target for the next one: same level or higher first, then a
+# free backup (Gemini's free tier, then the local model), never a family that
+# already ran out this turn. So a turn can go Claude, ChatGPT, Gemini, local.
+# Manual turns keep the backup chosen in Settings.
+def _auto_handoff_target(from_pid: str, tried: set) -> str | None:
+    """provider_failover's `next_for` for an Auto turn. The routing record is
+    only updated when the takeover actually starts (_auto_takeover_runner),
+    because failover can still refuse a pick."""
+    rec = getattr(_route_ctx, "rec", None)
+    if _auto_router is None or not isinstance(rec, dict) or rec.get("route_mode") != "auto":
+        return None
+    try:
+        ctx = _auto_router.RouteContext(message="", settings=_router_settings(), now=time.time(),
+                                        home_provider=ACTIVE_PROVIDER)
+        d = _auto_router.reselect(rec, _auto_candidates(), ctx, exclude_families=tried)
+    except Exception as e:
+        log.warning(f"[ROUTER] handoff pick failed: {e!r}")
+        return None
+    pid = d.provider_id
+    if not pid or pid not in PROVIDERS:
+        log.info(f"[ROUTER] {from_pid} ran out; no other model can take this turn")
+        return None
+    rec.setdefault("_handoff_plans", {})[pid] = d
+    log.info(f"[ROUTER] {from_pid} ran out; next is {pid} (reason={d.reason_code} backup={d.backup})")
+    return pid
+
+
+def _auto_takeover_runner(pid: str):
+    """Runner for one provider inside an Auto turn. When `pid` is a handoff
+    target, first point the routing record at it: its tools (a local backup
+    runs read-only; a full-agent backup gets every tool for strongest-level
+    work), its effort, and a fresh `route` event so the badge names the model
+    that is actually answering."""
+    real = _provider_runner(pid)
+
+    def run(message, project_path, sse):
+        rec = getattr(_route_ctx, "rec", None)
+        plans = rec.get("_handoff_plans") if isinstance(rec, dict) else None
+        d = plans.pop(pid, None) if plans else None
+        if d is not None:
+            try:
+                settings = _router_settings()
+                tier = d.tier or _auto_router.provider_tier(pid) or _auto_router.TOP
+                read_only, work_tier = _auto_tools_for(pid, tier, d.min_tier, bool(d.backup))
+                rec.update(chosen_provider=pid, chosen_tier=tier, read_only=read_only,
+                           route_reason=d.reason_code)
+                rec["_auto_tier"] = work_tier
+                ms = getattr(_route_ctx, "marker_state", None)
+                if isinstance(ms, dict):
+                    ms["read_only"] = read_only
+                effort, effort_auto = _route_effort(rec, pid, tier, d, settings, False)
+                rec.update(effort=effort, effort_auto=effort_auto)
+                _route_announce(rec, pid, tier, d.reason_code, d.reason_text,
+                                rec.get("category") or d.category, read_only, d.fallback,
+                                effort, effort_auto, settings, d.limited_family or "", sse)
+                log.info(f"[ROUTER] takeover -> {pid} tier={tier} read_only={read_only} "
+                         f"effort={effort or '(default)'}")
+            except Exception as e:
+                log.warning(f"[ROUTER] takeover setup for {pid} failed: {e!r}")
+        return real(message, project_path, sse)
+    return run
 
 
 def _log_usage(meta: dict, message: str = "") -> None:
@@ -9042,7 +9591,7 @@ def ask_hermes_cli_stream(message: str, project_path: str, send_sse) -> None:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=cli_env
+            cwd=_active_cwd(), env=cli_env, **_cli_spawn_kwargs()
         )
         _register_active_proc(proc)
         # Feed the prompt from a daemon thread, then close stdin so the CLI
@@ -9351,7 +9900,7 @@ def ask_codex_cli_stream(message: str, project_path: str, send_sse) -> None:
              *_codex_permission_args()],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=env,
+            cwd=_active_cwd(), env=env, **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
         # Drain diagnostics concurrently: a full stderr pipe blocks stdout too.
@@ -9526,15 +10075,154 @@ def ask_codex_cli_stream(message: str, project_path: str, send_sse) -> None:
     send_sse('done', '')
 
 
+def _agy_turn_model() -> str:
+    """Hydrogen slug for this turn, with DATA's effort dial applied (Auto
+    keeps the refreshed default, normally High)."""
+    base = PROVIDERS.get("gemini", {}).get("model", "")
+    if not _agy.is_hydrogen(base):
+        base = _agy.DEFAULT_MODEL
+    listed = (_MODEL_REFRESH.get("gemini", {}) or {}).get("models") or []
+    return _agy.with_effort(base, _effective_provider_effort(), listed)
+
+
+def _agy_ready_for_turn() -> bool:
+    """Gate before spawning a Gemini turn. A recorded signed-in state is
+    trusted (a turn that hits a lapsed session is stopped and reported). A
+    signed-out or missing record is re-checked with the free model listing
+    first, because the Captain may have just signed in from the terminal."""
+    if _agy_session_state().get("signed_in"):
+        return True
+    return bool(_agy_probe_and_record("turn"))
+
+
+_agy_watch_lock = threading.Lock()
+
+
+def _agy_watch_sign_in(limit_s: float = 600.0, every_s: float = 8.0) -> None:
+    """After `gemini login` opens the Antigravity terminal, poll the free
+    model listing until the sign-in lands (or ten minutes pass), so the brain
+    unlocks and the sign-in banner clears with nothing else to click."""
+    if not _agy_watch_lock.acquire(blocking=False):
+        return
+
+    def _run():
+        global _PENDING_CLI_AUTH
+        try:
+            deadline = time.time() + limit_s
+            while time.time() < deadline:
+                time.sleep(every_s)
+                if _agy_probe_and_record("login"):
+                    _bust_auth_cache()
+                    if _PENDING_CLI_AUTH and \
+                            cli_console.family_for_provider(_PENDING_CLI_AUTH) == "gemini" and \
+                            not str(ACTIVE_PROVIDER).startswith("ollama"):
+                        _PENDING_CLI_AUTH = ""
+                    log.info("[AGY] sign-in detected after the console login")
+                    return
+        except Exception as e:
+            log.warning(f"[AGY] sign-in watch failed: {e}")
+        finally:
+            _agy_watch_lock.release()
+    threading.Thread(target=_run, daemon=True, name="agy-login-watch").start()
+
+
+# Watchdog limits for one Antigravity turn, in seconds. stdin stays open until
+# the result event (closing it ends the agy session), so a session that never
+# sends one would hang the pane for good. agy runs tools itself and a long
+# shell command can keep the stream quiet for a while, so the idle limit is
+# generous; stderr output counts as activity too.
+_AGY_START_TIMEOUT_S = 60.0     # the init event must arrive within this
+_AGY_IDLE_TIMEOUT_S = 600.0     # no output at all for this long
+_AGY_HARD_CAP_S = 5400.0        # the whole turn
+_AGY_WATCH_TICK_S = 0.5
+
+
+_AGY_AUTH_WAIT_S = 3.0          # how long init may wait for the sign-in log line
+
+
+def _agy_turn_log_path() -> Path:
+    """A fresh per-turn file for agy's log (it names the sign-in in use)."""
+    p = Path(tempfile.gettempdir()) / (
+        f"data-agy-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.log")
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    return p
+
+
+def _agy_sign_in_problem(log_path: Path, wait_s: float | None = None) -> str:
+    """'' when agy's log for this turn shows the free consumer Google sign-in
+    with no Cloud project, else a one-line reason. Called at the init event,
+    before the prompt is released. agy writes the line before init (checked
+    live on v1.5.20), so the short wait only covers a slow disk. Fails CLOSED:
+    no line means DATA cannot prove the run is free."""
+    deadline = time.monotonic() + (_AGY_AUTH_WAIT_S if wait_s is None else wait_s)
+    while True:
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        verdict = _agy.auth_problem(text)
+        if verdict is not None:
+            return verdict
+        if time.monotonic() >= deadline:
+            return "Antigravity did not report which Google sign-in it is using"
+        time.sleep(0.1)
+
+
+def _agy_stop_note(reason: str, refused: str = "") -> str:
+    """The chat line for a turn DATA stopped on its own."""
+    if reason == "model":
+        return (f"{refused}, so DATA stopped it before sending your message. "
+                f"DATA runs Gemini on the free Hydrogen model only, Captain.")
+    if reason == "auth":
+        return (f"{refused}, so DATA stopped it before sending your message. "
+                f"DATA runs Gemini on the free Google sign-in only, Captain.")
+    def _n(seconds: float, unit: int, word: str) -> str:
+        n = max(1, round(seconds / unit))
+        return f"{n} {word}" + ("" if n == 1 else "s")
+    if reason == "start":
+        return (f"Antigravity did not start within {_n(_AGY_START_TIMEOUT_S, 1, 'second')}, "
+                f"so DATA stopped it.")
+    if reason == "idle":
+        return (f"Antigravity went quiet for {_n(_AGY_IDLE_TIMEOUT_S, 60, 'minute')} without "
+                f"finishing, so DATA stopped it.")
+    if reason == "cap":
+        return (f"Antigravity ran past DATA's limit of {_n(_AGY_HARD_CAP_S, 60, 'minute')} "
+                f"for one turn, so DATA stopped it.")
+    return ""
+
+
 def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     """
-    Google Gemini CLI runner. Pipes prompt via stdin.
-    Uses free-tier Google AI Studio auth (gemini login).
+    Gemini brain on Google's Antigravity CLI (`agy`), headless stream-json.
+    The prompt goes in on stdin as one stream-json message (no Windows 32 KB
+    argv limit); replies stream back as step_update text deltas, parsed by
+    agy_cli.StreamParser. Free Google sign-in only: billing env vars are
+    stripped, AI-credit overage use is forced off on every run, a saved
+    API-key or Cloud-project setting refuses the turn before anything is
+    spawned, and the prompt is released only once init names a Hydrogen model
+    AND agy's per-turn log shows the free consumer sign-in.
     """
     global _session_turns
     exe = _provider_executable("gemini")
     if not exe:
-        send_sse('token', "Gemini CLI is not installed, Captain. Run: npm i -g @google/gemini-cli")
+        send_sse('token', "The Antigravity CLI (DATA's Gemini brain) is not installed, Captain. "
+                          "Type `install gemini` here, or install it from Settings > AI Connectors.")
+        send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+        send_sse('done', '')
+        return
+    # Money gate, checked fresh every turn rather than through the cached probe.
+    problem = _agy.settings_problem()
+    if problem:
+        log.warning(f"[AGY] refused turn: {problem}")
+        send_sse('token', f"{problem} DATA runs Gemini on the free Google sign-in only, Captain.")
+        send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+        send_sse('done', '')
+        return
+    if not _agy_ready_for_turn():
+        _emit_login_needed(send_sse, "gemini")
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
@@ -9543,82 +10231,224 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
     prompt = _build_history_prompt(message, project_path)
     full_input = soul + "\n\n---\n\n" + prompt
 
-    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY")}
-    env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --no-deprecation").strip()
-    send_sse('thinking', "*Gemini Mode — invoking Google AI Studio*")
-    log.info(f"[GEMINI] subprocess starting prompt_len={len(full_input)}")
+    model = _agy_turn_model()
+    log_path = _agy_turn_log_path()
+    argv = _agy.build_argv(exe, model, read_only=_turn_read_only(), log_file=str(log_path))
+    effort_word = model.rsplit("-", 1)[-1]
+    send_sse('thinking', f"*Gemini Mode ({_agy.label(model)}, {effort_word} effort): "
+                         f"invoking Antigravity, free tier*")
+    log.info(f"[AGY] subprocess starting model={model} read_only={_turn_read_only()} "
+             f"prompt_len={len(full_input)}")
 
     try:
         proc = subprocess.Popen(
-            # --yolo: auto-approve tool calls; --skip-trust: bypass the trusted-
-            # folders check that otherwise demotes us back to "default" approval
-            # mode and refuses to run headlessly in untrusted cwd.
-            [exe, "--model", PROVIDERS["gemini"]["model"], "--yolo", "--skip-trust"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=env,
+            cwd=_active_cwd(), env=_agy_child_env(), **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
-    except FileNotFoundError:
-        send_sse('token', "Gemini executable found at startup but failed to launch, Captain.")
+    except OSError as e:
+        send_sse('token', f"The Antigravity CLI failed to launch, Captain ({e}).")
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
 
-    # Gemini CLI sometimes closes stdin before we finish writing (especially on
-    # Windows with large prompts) — that surfaces as [Errno 22] Invalid argument.
-    # Push stdin write to a thread and swallow pipe errors so the real reason
-    # comes through stderr below instead of crashing the dispatch.
-    def _feed_stdin():
+    from collections import deque
+    stderr_tail = deque(maxlen=128)
+    auth_hit = threading.Event()
+    prompt_ok = threading.Event()    # init arrived, on a Hydrogen model
+    turn_over = threading.Event()    # the stdout loop has finished
+    started = time.monotonic()
+    last_output = [started]          # stdout or stderr, for the idle limit
+    stop_reason: list = []           # watchdog or model guard; first one wins
+    stop_lock = threading.Lock()
+
+    def _stop(reason: str) -> None:
+        with stop_lock:
+            if stop_reason or turn_over.is_set():
+                return
+            stop_reason.append(reason)
+        log.warning(f"[AGY] stopping the CLI ({reason})")
+        _kill_proc_tree(proc)
+
+    # stderr is read line by line: with no session agy prints "Authentication
+    # required" and then WAITS a minute for a pasted code, so a block read
+    # would never return. The first such line stops the turn at once.
+    def drain_stderr():
         try:
-            proc.stdin.write(full_input)
+            for ln in iter(proc.stderr.readline, ""):
+                last_output[0] = time.monotonic()
+                if auth_hit.is_set():
+                    continue
+                if _agy.AUTH_REQUIRED_RE.search(ln):
+                    auth_hit.set()
+                    log.warning("[AGY] CLI asked for a sign-in; stopping it")
+                    _kill_proc_tree(proc)
+                    continue
+                stderr_tail.append(ln)
+        except (OSError, ValueError):
+            pass
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    # The prompt is one stream-json line, held back until the init event.
+    # With no session agy reads stdin for a pasted sign-in code, so a prompt
+    # written up front could be taken (and sent to Google) as that code; init
+    # only arrives once agy has a session, and it names the model, which must
+    # be Hydrogen before anything is sent (agy prints init before it reads
+    # stdin, checked live on v1.5.20). stdin then stays open until the result
+    # event arrives: closing it ends the agy session.
+    def _feed_stdin():
+        while not prompt_ok.wait(0.1):
+            if turn_over.is_set() or auth_hit.is_set() or stop_reason:
+                return
+        try:
+            proc.stdin.write(_agy.user_message(full_input))
+            proc.stdin.flush()
         except (OSError, ValueError) as ex:
-            log.warning(f"[GEMINI] stdin write failed: {ex!r}")
-        finally:
-            try: proc.stdin.close()
-            except Exception: pass
+            log.warning(f"[AGY] stdin write failed: {ex!r}")
     threading.Thread(target=_feed_stdin, daemon=True).start()
 
-    final_text = ""
-    for line in proc.stdout:
-        final_text += line
-        send_sse('token', line)
-    proc.wait()
+    # Before init the start limit applies; after it, the idle limit.
+    def _watchdog():
+        while not turn_over.wait(_AGY_WATCH_TICK_S):
+            now = time.monotonic()
+            if not prompt_ok.is_set():
+                if now - started > _AGY_START_TIMEOUT_S:
+                    return _stop("start")
+            elif now - last_output[0] > _AGY_IDLE_TIMEOUT_S:
+                return _stop("idle")
+            if now - started > _AGY_HARD_CAP_S:
+                return _stop("cap")
+    threading.Thread(target=_watchdog, daemon=True, name="agy-watchdog").start()
+
+    parser = _agy.StreamParser()
+    terminal_received = False
+    stream_error = ""
+    refused = ""        # why the turn was stopped at init, before the prompt
+    try:
+        for line in proc.stdout:
+            last_output[0] = time.monotonic()
+            for kind, val in parser.feed(line):
+                if kind == "init":
+                    # Both gates run before the prompt is released: the model
+                    # must be Hydrogen and the sign-in the free consumer one.
+                    refused = _agy.model_problem(val)
+                    if refused:
+                        _stop("model")
+                        break
+                    refused = _agy_sign_in_problem(log_path)
+                    if refused:
+                        _stop("auth")
+                        break
+                    prompt_ok.set()
+                elif kind == "token":
+                    send_sse('token', val)
+                elif kind == "thinking":
+                    send_sse('thinking', val)
+                elif kind == "tool":
+                    _note_tool_use(f"agy:{val}")
+                elif kind == "result":
+                    terminal_received = True
+            if terminal_received or refused:
+                break   # one prompt, one result: the turn is complete
+    except Exception as e:
+        log.warning(f"[AGY] stream read failed: {e}")
+        stream_error = f"stream error: {e}"
+    finally:
+        turn_over.set()
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
     preempted    = getattr(proc, "_preempted", False)
     user_stopped = getattr(proc, "_user_stopped", False)
-    was_killed = ((proc.returncode is not None and proc.returncode < 0) and not preempted) or user_stopped
+    auth_required = auth_hit.is_set()
+    stopped = stop_reason[0] if stop_reason else ""
+    was_killed = ((proc.returncode is not None and proc.returncode < 0)
+                  and not preempted and not terminal_received and not auth_required
+                  and not stopped) or user_stopped
     _unregister_active_proc(proc)
-    stderr = proc.stderr.read().strip()
-    log.info(f"[GEMINI] done exit={proc.returncode} final_len={len(final_text)} preempted={preempted} stderr={stderr[:200]!r}")
+    stderr_thread.join(timeout=0.5)
+    try:
+        log_path.unlink()   # it holds the account e-mail; agy is done with it
+    except OSError:
+        pass
+    stderr_lines = list(stderr_tail)
+    stderr = "".join(stderr_lines).strip()
+    final_text = parser.final_text()
+    status = parser.status
+    error_text = stream_error
+    if status and status != "SUCCESS":
+        error_text = parser.error or error_text or f"Antigravity ended the turn ({status})."
+    stop_note = _agy_stop_note(stopped, refused) if stopped else ""
+    usage = parser.usage()
+    # Usage is logged under the model agy says it ran (a Hydrogen slug, or a
+    # refused one), else the requested slug (no report, or a display name).
+    ran_model = (parser.model if parser.model and (_agy.is_hydrogen(parser.model)
+                                                   or stopped == "model") else model)
+    log.info(f"[AGY] done exit={proc.returncode} status={status or '-'} final_len={len(final_text)} "
+             f"model={ran_model} in={usage['input_tokens']} out={usage['output_tokens']} "
+             f"preempted={preempted} auth_required={auth_required} stopped={stopped or '-'} "
+             f"error={error_text[:160]!r} stderr={stderr[-200:]!r}")
 
     if preempted:
         send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
         send_sse('done', '')
         return
 
-    gemini_auth_failed = False
     gemini_handed_off = False
     if was_killed:
         msg = "Aborted, Captain."
         if not final_text:
             send_sse('token', msg); final_text = msg
-    elif (proc.returncode not in (0, None) or not final_text.strip()) and \
-            cli_console.looks_logged_out("gemini", f"{stderr}\n{final_text[-2000:]}"):
-        # Gemini exits non-zero with an "auth method" / credentials error when it
-        # has never been signed in (or its OAuth grant lapsed).
-        gemini_auth_failed = True
+    elif auth_required or (not final_text.strip() and
+                           cli_console.looks_logged_out("gemini", f"{error_text}\n{stderr}")):
+        # The session lapsed (or was signed out) since DATA last checked.
+        _agy_record_session(False, "turn")
         if final_text.strip():
             send_sse('token', "\n\n")
         final_text = _emit_login_needed(send_sse, "gemini")
-    elif not final_text.strip() and _failover.claim_limit_text(stderr):
-        # Gemini hit its quota and the backup model is taking the turn over,
-        # so this runner writes no history for it.
+        error_text = error_text or "auth"
+    elif stop_note:
+        # DATA stopped the turn itself (watchdog, or a non-Hydrogen model).
+        note = f"\n\n({stop_note})" if final_text.strip() else stop_note
+        send_sse('token', note)
+        final_text += note
+        error_text = error_text or stop_note
+    elif not final_text.strip() and _failover.claim_limit_text(
+            f"{error_text}\n{''.join(stderr_lines[-5:])}"):
+        # The free quota ran out and the backup model is taking the turn over,
+        # so this runner writes no history for it. Only the error and the last
+        # few stderr lines are matched, so an old "429" in the log tail of a
+        # turn that failed for another reason does not trigger a handoff.
         gemini_handed_off = True
+        error_text = error_text or "quota limit"
     elif not final_text.strip():
-        fallback = stderr or "Gemini returned no output, Captain."
-        send_sse('token', fallback); final_text = fallback
+        fallback = error_text.strip() or stderr[-1500:] or "Gemini returned no output, Captain."
+        send_sse('token', fallback)
+        final_text = fallback
+        error_text = error_text or "no output"
+    elif error_text:
+        # Part of a reply streamed, then the turn failed (the free quota ran
+        # out mid-answer, say). Say so rather than leave a reply that just stops.
+        note = f"\n\n(Antigravity stopped: {error_text.strip()[:300]})"
+        send_sse('token', note)
+        final_text += note
 
-    if not was_killed and not gemini_auth_failed and not gemini_handed_off:
+    if terminal_received and status == "SUCCESS":
+        _agy_record_session(True, "turn")
+
+    if not was_killed and not error_text and not gemini_handed_off:
         conversation_history.append({"role": "user",      "content": message})
         conversation_history.append({"role": "assistant", "content": final_text.strip()})
         if len(conversation_history) > MAX_HISTORY:
@@ -9626,8 +10456,19 @@ def ask_gemini_cli_stream(message: str, project_path: str, send_sse) -> None:
         _save_history(conversation_history)
         _session_turns += 1
 
-    _log_usage(_empty_usage_meta(_current_provider_id()), message)
-    send_sse('meta', json.dumps({'input_tokens': 0, 'output_tokens': 0}))
+    fresh_in = max(0, usage["input_tokens"] - usage["cache_read_tokens"])
+    usage_meta = _empty_usage_meta(_current_provider_id())
+    usage_meta.update({
+        "input_tokens":      fresh_in,
+        "output_tokens":     usage["output_tokens"],
+        "cache_read_tokens": usage["cache_read_tokens"],
+        "models": [{"model": ran_model, "input_tokens": fresh_in,
+                    "output_tokens": usage["output_tokens"],
+                    "cache_read_tokens": usage["cache_read_tokens"],
+                    "cache_write_tokens": 0, "cost_usd": 0.0}],
+    })
+    _log_usage(usage_meta, message)
+    send_sse('meta', json.dumps(usage_meta))
     send_sse('done', '')
 
 
@@ -9701,7 +10542,7 @@ def ask_grok_cli_stream(message: str, project_path: str, send_sse) -> None:
         proc = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            cwd=_active_cwd(), env=_grok_child_env(),
+            cwd=_active_cwd(), env=_grok_child_env(), **_cli_spawn_kwargs(),
         )
         _register_active_proc(proc)
     except OSError as e:
@@ -10128,6 +10969,763 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
     send_sse('done', '')
 
 
+# ── OpenRouter free backup (router 1.4.0) ───────────────────────────────────
+# One OpenAI-style endpoint, openrouter/free, that picks a random free model
+# able to call tools. Auto uses it after Gemini's free tier and before the
+# local model. Always read-only, on every turn and on a manual pick too:
+# whatever it reads leaves this machine for a free endpoint that may log or
+# train on it, and the model behind the router changes between requests.
+# Request body, stream parser and error rules live in openrouter_free.py.
+OPENROUTER_MAX_ROUNDS = 6        # each round is one request out of 50 a day
+OPENROUTER_MAX_TOOL_CHARS = 12000
+OPENROUTER_TIMEOUT = 120
+OPENROUTER_TOOLS = ("web_search", "web_extract", "read_file", "list_directory",
+                    "search_history", "recall_memory", "load_skill")
+# A setup problem (refused key, privacy settings, negative balance, no
+# network) or a short capacity problem seen on a recent turn: Auto stops
+# offering OpenRouter until the hold runs out or the key changes.
+_OR_HOLD = {"until": 0.0, "why": "", "key": ""}
+_OR_HOLD_SECS = 30 * 60
+_OR_LIMIT_LABEL = {
+    "daily": "free daily limit", "minute": "free per-minute limit", "rate": "free per-minute limit",
+    "upstream": "free-model capacity limit", "unavailable": "free-model capacity limit",
+    "privacy": "privacy-setting block", "auth": "API key problem", "nokey": "API key problem",
+    "credits": "account balance block", "other": "request error",
+}
+# Only OpenRouter's own request allowances are usage limits. Anything else
+# hands the turn on without marking a limit window.
+_OR_LIMIT_KINDS = frozenset({"daily", "minute", "rate"})
+# Busy or unavailable free models: Auto skips OpenRouter briefly instead.
+_OR_SHORT_HOLDS = {"upstream": 2 * 60, "unavailable": 5 * 60}
+# The runner's own wait before a retry. Tests replace this one name; patching
+# time.sleep itself would make the bridge's background loops spin.
+_or_sleep = time.sleep
+# Files never read on this provider's behalf: anything that looks like it
+# holds a key, token, password, login or wallet.
+_OR_SECRET_NAME_RE = re.compile(
+    r"^\.env(\..*)?$|^\.(netrc|npmrc|pypirc|git-credentials|pgpass)$|^auth\.json$"
+    r"|^id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|pfx|p12|kdbx|jks|keystore|ppk|gpg)$"
+    r"|secret|token|credential|password|passwd|cookie|api[_-]?key|private[_-]?key"
+    r"|keypair|wallet|mnemonic|seed[_-]?phrase",
+    re.I)
+_OR_SECRET_DIRS = ("/.ssh/", "/.aws/", "/.gnupg/", "/.azure/", "/.kube/", "/.docker/",
+                   "/.config/gcloud/", "/secrets/")
+_OR_SECRET_MSG = ("that file looks like it holds keys, tokens or passwords, so it is never sent "
+                  "to a free model")
+_OR_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}$")
+# Credential-shaped text, scrubbed from everything this provider is sent
+# (prompts and tool results), so a key pasted into a chat or sitting in a
+# readable file never reaches a free endpoint.
+_OR_REDACT_RES = tuple(re.compile(p, f) for p, f in (
+    (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
+    (r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}", 0),
+    (r"\bsk-[A-Za-z0-9_\-]{16,}", 0),
+    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}", 0),
+    (r"\bxox[abposr]-[A-Za-z0-9-]{10,}", 0),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
+    (r"\bAIza[0-9A-Za-z_\-]{35}", 0),
+    (r"\bre_[A-Za-z0-9_]{20,}", 0),
+    (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", 0),
+    (r"\bbearer\s+[A-Za-z0-9._\-~+/]{20,}=*", re.I),
+    (r"\b0x[0-9a-fA-F]{64}\b", 0),
+    (r"\b[1-9A-HJ-NP-Za-km-z]{80,90}\b", 0),
+    (r"\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*\]", 0),
+    (r"\bwhsec_[A-Za-z0-9+/=]{16,}", 0),                    # Stripe webhook secret
+    (r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}", 0),                 # Telegram bot token
+    (r"\b[0-9a-f]{32}\.[A-Za-z0-9_\-]{16,}", 0),            # Ollama-style key
+    (r"\b(?:EAA[A-Za-z0-9]{30,}|IG[A-Za-z0-9]{2}[A-Za-z0-9_\-]{40,})", 0),  # Meta / Instagram
+))
+# Applied to text from this machine (files, memory, history, prompts) but not
+# to public web pages, where long ids in links are normal and not ours.
+_OR_LOCAL_REDACT_RES = tuple(re.compile(p, f) for p, f in (
+    (r"\b[0-9a-fA-F]{64}\b", 0),                            # raw 32-byte hex key
+))
+# Long token candidates. One is hidden only when a single stretch between
+# '-' or '_' is 24+ characters and mixes upper case, lower case and digits:
+# that is how OAuth and access tokens of any brand look, while long file
+# names and slugs ('Reel-Script-2026-11-30-Final') break into short words.
+_OR_LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-])")
+# Public ids that look like tokens but grant nothing: Vercel deployment,
+# project and team ids, YouTube playlist ids.
+_OR_PUBLIC_ID_RE = re.compile(r"^(?:dpl|prj|team)_[A-Za-z0-9]+$|^PL[A-Za-z0-9_\-]{32}$")
+
+
+def _or_hide_token(m) -> str:
+    if _OR_PUBLIC_ID_RE.match(m.group(0)):
+        return m.group(0)
+    seg = max(re.split(r"[-_]", m.group(0)), key=len)
+    if (len(seg) >= 24 and re.search(r"[A-Z]", seg) and re.search(r"[a-z]", seg)
+            and re.search(r"[0-9]", seg)):
+        return "[REDACTED]"
+    return m.group(0)
+_OR_ASSIGN_RE = re.compile(
+    r"([\"']?[\w.\-]{0,40}(?:api[_\-]?key|secret|token|passw(?:or)?d|pwd|private[_\-]?key"
+    r"|access[_\-]?key|[_\-]key)[\w.\-]{0,20}[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{8,})", re.I)
+# A password inside a link: scheme://user:PASSWORD@host
+_OR_URL_PASS_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(?=@)")
+# An app password written in spaced groups (Gmail: four groups of four).
+_OR_APP_PASS_RE = re.compile(
+    r"(\b(?:app[ _\-]?)?(?:passw(?:or)?d|pwd|passcode)\b[^\n]{0,24}?)"
+    r"\b[A-Za-z]{4}[ \-][A-Za-z]{4}[ \-][A-Za-z]{4}[ \-][A-Za-z]{4}\b", re.I)
+# Wallet recovery phrases: 12 or more BIP39 words in a row, with only spaces,
+# numbering or light punctuation between them. The list ships beside this file.
+_OR_SEED_MIN_WORDS = 12
+_OR_SEED_GAP_RE = re.compile(r"[\s,.;:|()\-\"'\d]{1,12}")
+_OR_BIP39: set = set()
+
+
+def _or_bip39() -> set:
+    if not _OR_BIP39:
+        try:
+            words = (Path(__file__).parent / "bip39_english.txt").read_text(encoding="utf-8").split()
+            _OR_BIP39.update(w.strip().lower() for w in words if w.strip())
+        except Exception as e:
+            log.warning(f"[OPENROUTER] BIP39 word list missing, seed phrases rely on the other rules: {e}")
+    return _OR_BIP39
+
+
+def _or_redact_seed(text: str) -> str:
+    """Replace any run of 12+ BIP39 words (a wallet recovery phrase)."""
+    words = _or_bip39()
+    if not words:
+        return text
+    spans, run = [], []
+    for m in re.finditer(r"[A-Za-z]+", text):
+        w = m.group(0).lower()
+        if w in words and (not run or _OR_SEED_GAP_RE.fullmatch(text[run[-1].end():m.start()])):
+            run.append(m)
+            continue
+        if len(run) >= _OR_SEED_MIN_WORDS:
+            spans.append((run[0].start(), run[-1].end()))
+        run = [m] if w in words else []
+    if len(run) >= _OR_SEED_MIN_WORDS:
+        spans.append((run[0].start(), run[-1].end()))
+    for s, e in reversed(spans):
+        text = text[:s] + "[REDACTED]" + text[e:]
+    return text
+
+
+def _or_redact(text, local: bool = True) -> str:
+    """Hide credential-shaped strings. Names stay, values become [REDACTED].
+    local=False is for public web pages: the brand-specific key shapes still
+    apply, but not the broad rules for long tokens and recovery phrases."""
+    text = "" if text is None else str(text)
+    for rx in _OR_REDACT_RES:
+        text = rx.sub("[REDACTED]", text)
+    text = _OR_URL_PASS_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    text = _OR_APP_PASS_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    if local:
+        for rx in _OR_LOCAL_REDACT_RES:
+            text = rx.sub("[REDACTED]", text)
+        text = _OR_LONG_TOKEN_RE.sub(_or_hide_token, text)
+        text = _or_redact_seed(text)
+    return _OR_ASSIGN_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+
+
+def _or_within(path, root) -> bool:
+    p = os.path.normcase(str(path)).rstrip("\\/")
+    r = os.path.normcase(str(root)).rstrip("\\/")
+    return p == r or p.startswith(r + os.sep)
+
+
+def _or_resolved(p):
+    try:
+        return Path(p).expanduser().resolve()
+    except Exception:
+        return None
+
+
+def _or_denied_roots() -> list:
+    """Folders never read for this provider, even inside an allowed one. The
+    users folder holds every pane's chat history and each profile's private
+    files; the memory file inside it is allowed by exact path instead."""
+    home = Path.home()
+    roots = [HERMES_DIR, USERS_DIR, home / "AppData", home / ".claude", home / ".codex",
+             home / ".config", home / "Library"]
+    roots += [Path(os.environ[v]) for v in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA")
+              if os.environ.get(v)]
+    return [r for r in (_or_resolved(x) for x in roots) if r is not None]
+
+
+# Whole personal folders are never a project root for this provider: loose
+# files in them hold real keys and wallet phrases (Worf, 2026-11-30).
+_OR_BROAD_DIRS = ("Documents", "Desktop", "Downloads", "OneDrive", "OneDrive/Documents",
+                  "OneDrive/Desktop", "Pictures", "Videos", "Music")
+# A folder holding any of these is a browser profile (cookies, saved logins,
+# history): Chromium-family and Firefox.
+_OR_BROWSER_MARKERS = ("Local State", "Login Data", "Cookies", "Web Data",
+                       "logins.json", "key4.db", "cookies.sqlite")
+
+
+def _or_allowed_roots(project_path: str = "") -> list:
+    """Only the active project. A project at the home folder, a drive root,
+    anything above home, or a whole personal folder such as Documents or
+    Desktop never counts: it would open loose key files too."""
+    proj = project_path or _project_path
+    if not proj:
+        return []
+    home = _or_resolved(Path.home()) or Path.home()
+    r = _or_resolved(Path(proj))
+    if r is None or r == Path(r.anchor) or _or_within(home, r):
+        return []
+    broad = {os.path.normcase(str(b)) for b in
+             (_or_resolved(Path.home() / d) for d in _OR_BROAD_DIRS) if b is not None}
+    if os.path.normcase(str(r)) in broad:
+        return []
+    return [r]
+
+
+def _or_in_browser_profile(real: Path) -> bool:
+    """True when the path is, or sits anywhere inside, a browser profile
+    folder. Only called on local paths (network paths are refused first).
+    The walk stops below the home folder: every Windows profile root has a
+    legacy 'Cookies' junction, and allowed roots are always inside home."""
+    home = os.path.normcase(str(_or_resolved(Path.home()) or Path.home()))
+    try:
+        if real.name in _OR_BROWSER_MARKERS:
+            return True
+        cur = real if real.is_dir() else real.parent
+        while _or_within(cur, home) and os.path.normcase(str(cur)) != home:
+            if any((cur / m).exists() for m in _OR_BROWSER_MARKERS):
+                return True
+            cur = cur.parent
+        return False
+    except OSError:
+        return True
+
+
+def _or_path_refusal(path: str, project_path: str = "") -> str:
+    """'' when this provider may read the path, else why not. String checks
+    run before anything touches the filesystem, so a network share is never
+    contacted (contacting one would hand over this account's password hash)."""
+    raw = str(path or "").strip().strip('"')
+    if not raw:
+        return "a path is required"
+    norm = raw.replace("\\", "/")
+    if norm.startswith("//") or norm.lower().startswith("file:"):
+        return "network shares and device paths cannot be opened on this backup model"
+    if ":" in (norm[2:] if re.match(r"^[A-Za-z]:", norm) else norm):
+        return "that path form cannot be opened on this backup model"
+    if _or_secret_path(raw):
+        return _OR_SECRET_MSG
+    real = _or_resolved(raw)
+    if real is None:
+        return "that path could not be checked, so it cannot be opened on this backup model"
+    if _or_secret_path(str(real)):
+        return _OR_SECRET_MSG
+    exact = {os.path.normcase(str(r)) for r in (_or_resolved(COMPUTER_MEMORY_FILE), _or_resolved(LOG_FILE)) if r}
+    if os.path.normcase(str(real)) in exact:
+        return ""
+    if any(_or_within(real, d) for d in _or_denied_roots()):
+        return "app data and settings folders cannot be read on this backup model"
+    root = next((r for r in _or_allowed_roots(project_path) if _or_within(real, r)), None)
+    if root is None:
+        return ("only the active project folder, the memory file and the bridge log can be read "
+                "on this backup model")
+    if any(part.startswith(".") and part not in (".", "..")
+           for part in Path(os.path.relpath(real, root)).parts):
+        return "hidden files and folders cannot be read on this backup model"
+    if _or_in_browser_profile(real):
+        return "browser profiles (cookies, saved logins, history) cannot be read on this backup model"
+    return ""
+
+_OPENROUTER_WORKING_RULES = """## Working rules for this backup model
+
+You are a free backup model with a short tool budget: every tool round counts
+against a small daily allowance, and a confidently wrong answer costs the
+Captain far more than a short honest one.
+
+1. NEVER invent a fact about this system. If the Captain asks how something
+   works, where a file lives, or why something broke, read the file or log and
+   quote it. If you have not read it this turn, say so plainly.
+2. One tool call at a time, and read the result before the next. If a tool
+   errors or returns nothing, do not reissue it with reworded arguments.
+3. You have at most {rounds} tool rounds. Plan the shortest path; one or two
+   searches or reads are usually enough.
+4. Once you have the answer, stop calling tools and write it.
+5. Your tools are read-only: web search, page reading, file reading, folder
+   listing and memory search. There is no shell, no editing, no mail, no
+   calendar and no desktop control. Only the active project folder, the
+   memory file and the bridge log can be read; files that hold keys, tokens,
+   passwords or browser logins are refused, anything that looks like a key is
+   shown as [REDACTED], and pages on this computer or its network cannot be
+   opened. A refusal is final: do not retry it with another path.
+6. If web_search fails, or its results are about something other than the
+   question, do not fill the gap from memory. Say search is not giving usable
+   results, and label anything you add as unverified.
+7. Call tools only through the tool mechanism. Never write tool-call markup in
+   your reply.
+""".format(rounds=OPENROUTER_MAX_ROUNDS - 1)
+
+
+def _openrouter_hold() -> str:
+    """Why Auto should not offer OpenRouter right now, or ''. A different key
+    clears the hold at once, so fixing a refused key works immediately."""
+    if time.time() >= _OR_HOLD["until"]:
+        return ""
+    if _OR_HOLD.get("key") and _OR_HOLD["key"] != _orf.mask_key(_openrouter_key()):
+        return ""
+    return _OR_HOLD["why"]
+
+
+def _openrouter_set_hold(why: str, secs: float = _OR_HOLD_SECS) -> None:
+    _OR_HOLD.update(until=time.time() + secs, why=why, key=_orf.mask_key(_openrouter_key()))
+
+
+def _openrouter_runtime_block(status: str) -> str:
+    model = PROVIDERS.get("openrouter", {}).get("model", _orf.FREE_ROUTER)
+    return (
+        f"## Runtime Configuration\n"
+        f"You are a free model picked by OpenRouter's free router (`{model}`), answering as "
+        f"a backup because the Captain's subscription models cannot take this turn. If the "
+        f"Captain asks what model you are, say you are a free model chosen by OpenRouter's "
+        f"free router, and that the exact model is named in this reply's activity log. You "
+        f"are NOT Claude and NOT GPT. Auto mode picks the model for each turn, and this turn "
+        f"it is you."
+        f"{chr(10) * 2 + status if status else ''}\n\n"
+        f"This turn is read-only. You can search the web, read pages, read files, list folders "
+        f"and search past conversations. You cannot edit files, run commands, send anything, "
+        f"or schedule tasks. If the request needs any of that, say in one line that it needs "
+        f"Claude or ChatGPT once their limits reset, and stop.\n\n"
+        f"Detail this prompt does not carry lives on disk. Read it rather than guessing:\n"
+        f"- Full persistent memory: {COMPUTER_MEMORY_FILE}\n"
+        f"- Bridge log: {LOG_FILE}"
+    )
+
+
+def _openrouter_working_rules() -> str:
+    return _OPENROUTER_WORKING_RULES
+
+
+
+# Retail has no hand-written local briefing, so the backup prompt carries the
+# start of the memory file and points at the rest on disk.
+OPENROUTER_SOUL_CHARS = 8000
+OPENROUTER_MEMORY_CHARS = 6000
+
+
+def _or_capped(text: str, limit: int, where) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit("\n", 1)[0]
+    return cut + f"\n\n[Continues in {where}; read it when a question needs more.]"
+
+
+def _openrouter_status() -> str:
+    """Which subscription models are at their limit, so a question about why
+    the usual model is not answering gets a factual reply."""
+    parts = []
+    for fam, label in (("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini")):
+        try:
+            until = _failover.limited_until(fam)
+        except Exception:
+            until = None
+        if until:
+            when = _failover._fmt_time(until)
+            parts.append(f"{label} is at its usage limit{' until ' + when if when else ''}")
+    return ("Model status right now: " + "; ".join(parts) + ".") if parts else ""
+
+
+def _load_soul_openrouter() -> str:
+    """Compact system prompt for the OpenRouter free backup: identity, the
+    start of the persistent memory, runtime truth and working rules. Leaves
+    out the skills manifest, marker documentation and source-file index: a
+    read-only backup cannot use them, and every character goes to a free
+    endpoint that may log it."""
+    soul = ""
+    try:
+        sp = HERMES_DIR / "SOUL.md"
+        if sp.exists():
+            soul = sp.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        soul = ""
+    soul = _or_capped(soul, OPENROUTER_SOUL_CHARS, HERMES_DIR / "SOUL.md") if soul \
+        else _COMPUTER_IDENTITY.strip()
+    parts = [_active_captain_block() + soul]
+    mem = ""
+    try:
+        if COMPUTER_MEMORY_FILE.exists():
+            mem = COMPUTER_MEMORY_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        mem = ""
+    if mem:
+        parts.append("## Your Persistent Memory\n"
+                     + _or_capped(mem, OPENROUTER_MEMORY_CHARS, COMPUTER_MEMORY_FILE))
+    parts.append(_openrouter_runtime_block(_openrouter_status()))
+    parts.append(_openrouter_working_rules())
+    return "\n\n".join(parts)
+
+
+def _or_secret_path(path: str) -> bool:
+    """True when a path looks like it holds secrets. Checks the path as given
+    and as resolved, so '..' and links cannot slip past."""
+    if not path:
+        return False
+    forms = {str(path)}
+    try:
+        forms.add(str(Path(path).expanduser().resolve()))
+    except Exception:
+        pass
+    for f in forms:
+        norm = "/" + f.replace("\\", "/").strip("/").lower() + "/"
+        name = norm.strip("/").rsplit("/", 1)[-1]
+        if _OR_SECRET_NAME_RE.search(name) or any(d in norm for d in _OR_SECRET_DIRS):
+            return True
+    return False
+
+
+def _or_url_refusal(url: str) -> str:
+    """'' for a public http(s) link, else why it is refused. Blocks file://,
+    localhost (the bridge serves files there) and private or reserved
+    addresses, so a free model cannot read this machine through a URL."""
+    import ipaddress
+    import socket
+    try:
+        u = urllib.parse.urlsplit((url or "").strip())
+        port = u.port
+    except ValueError:
+        return "that is not a valid link"
+    local = "addresses on this computer or its network cannot be opened on this backup model"
+    if (u.scheme or "").lower() not in ("http", "https"):
+        return "only http and https links can be opened on this backup model"
+    host = (u.hostname or "").lower().rstrip(".")
+    if (not host or host == "localhost"
+            or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))):
+        return local
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if u.scheme.lower() == "https" else 80),
+                                   type=socket.SOCK_STREAM)
+    except OSError:
+        # Refuse what cannot be checked: an odd host form (such as hex
+        # 0x7f000001) may still resolve to this machine at fetch time.
+        return "that address could not be looked up, so it cannot be opened on this backup model"
+    if not infos:
+        return "that address could not be looked up, so it cannot be opened on this backup model"
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
+            return local
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+            return local
+    return ""
+
+
+class _OrRedirectGuard(urllib.request.HTTPRedirectHandler):
+    """Re-checks every redirect, so a public page cannot bounce the fetch to
+    localhost or a private address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        why = _or_url_refusal(newurl)
+        if why:
+            raise urllib.error.HTTPError(newurl, code, f"redirect refused: {why}", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _or_check_peer(conn) -> None:
+    """After connecting, before the request is sent: the address actually
+    reached must be public. Closes the gap between _or_url_refusal's lookup
+    and the fetch's own (DNS rebinding onto this machine or its network)."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(conn.sock.getpeername()[0]).split("%", 1)[0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        ok = ip.is_global and not ip.is_multicast and (mapped is None or mapped.is_global)
+    except Exception:
+        ok = False
+    if not ok:
+        try:
+            conn.sock.close()
+        except Exception:
+            pass
+        conn.sock = None
+        raise OSError("refused: that link resolved to this computer or its network")
+
+
+import http.client as _or_http   # noqa: E402
+
+
+class _OrHTTPConnection(_or_http.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _or_check_peer(self)
+
+
+class _OrHTTPSConnection(_or_http.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _or_check_peer(self)
+
+
+class _OrHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_OrHTTPConnection, req)
+
+
+class _OrHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_OrHTTPSConnection, req, context=self._context)
+
+
+def _or_opener():
+    """urllib opener for this provider's page reads: no proxy, every
+    connection pinned to a public address, every redirect re-checked."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _OrHTTPHandler,
+                                       _OrHTTPSHandler, _OrRedirectGuard)
+
+
+def _or_tools() -> list:
+    """OpenAI-shaped schemas for the read-only tools this backup gets."""
+    allowed = set(OPENROUTER_TOOLS) & _READ_ONLY_TOOLS
+    return [{"type": "function", "function": {
+                "name": t["name"], "description": t.get("description", ""),
+                "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}}
+            for t in TOOLS if t["name"] in allowed]
+
+
+def _or_run_tool(name: str, args: dict, project_path: str = "") -> str:
+    """Run one tool for the OpenRouter backup, with its privacy guards. Every
+    result is scrubbed of credential-shaped text before the model sees it."""
+    if name not in OPENROUTER_TOOLS or name not in _READ_ONLY_TOOLS:
+        return (f"Blocked: {name} is not available on this free backup model. It can only search "
+                "the web, read pages and files, list folders and search memory.")
+    args = dict(args or {})
+    if name in ("read_file", "list_directory"):
+        target = str(args.get("path") or "")
+        if not target and name == "list_directory":
+            target = str(project_path or _project_path or _active_cwd())
+        why = _or_path_refusal(target, project_path)
+        if why:
+            log.info(f"[OPENROUTER] refused {name} {target[:120]!r}: {why}")
+            return f"Blocked: {why}."
+        args["path"] = target
+    elif name == "load_skill":
+        sk = str(args.get("skill_name") or "")
+        if ".." in sk or not _OR_SKILL_NAME_RE.match(sk):
+            return "Blocked: a skill name is a plain name from the skills list, not a path."
+    elif name == "search_history":
+        try:
+            k = max(1, min(int(args.get("k") or 5), 5))
+        except (TypeError, ValueError):
+            k = 5
+        args.update(scope="current", k=k)      # this pane only, never every pane
+    elif name == "web_extract":
+        url = str(args.get("url") or "")
+        why = _or_url_refusal(url)
+        if why:
+            log.info(f"[OPENROUTER] refused url {url[:120]!r}: {why}")
+            return f"Blocked: {why}."
+        log.info(f"[TOOL] web_extract (guarded) {url[:120]}")
+        return _or_redact(tool_web_extract(url, opener=_or_opener()), local=False)
+    return _or_redact(execute_tool(name, args), local=(name != "web_search"))
+
+
+def ask_openrouter_stream(message: str, project_path: str, send_sse) -> None:
+    """OpenRouter free backup runner: a short read-only tool loop. The first
+    round lets openrouter/free pick a free model; later rounds stay on that
+    model so one model owns the tool-call thread. Each round is one request
+    out of the free daily allowance, so the last round must answer without
+    tools. A limit or setup problem goes to provider_failover, which hands
+    the turn to the next model (the local one) when it can."""
+    global _session_turns
+    pid = _current_provider_id()
+    if PROVIDERS.get(pid, {}).get("kind") != "openrouter":
+        pid = "openrouter"
+    router_model = PROVIDERS.get(pid, {}).get("model") or _orf.FREE_ROUTER
+    key = _openrouter_key()
+    model = router_model
+    in_tok = out_tok = 0
+    final_text = ""            # the last round's text: the answer itself
+    shown = [""]               # everything streamed to the Captain this turn
+    fresh = [True]             # no text yet this round
+    think = [""]
+    answered_by = []
+    problem = None
+    status = 0
+    seen = {}
+    # Dropped for the rest of this turn only, and only when OpenRouter names
+    # the price as the reason no endpoint fits. The model id stays free.
+    price_cap = True
+
+    def on_text(piece):
+        if fresh[0]:
+            fresh[0] = False
+            if shown[0] and not shown[0].endswith("\n"):
+                shown[0] += "\n\n"           # keep one round's text off the next
+                send_sse("token", "\n\n")
+        shown[0] += piece
+        send_sse("token", piece)
+
+    def on_reasoning(piece):
+        think[0] += piece
+        if len(think[0]) >= 160:
+            send_sse("thinking", think[0].strip()[:300])
+            think[0] = ""
+
+    if not key:
+        problem = {"kind": "nokey", "message": "no OpenRouter key", "hold": False}
+    else:
+        tools = _or_tools()
+        messages = [{"role": "system", "content": _or_redact(_load_soul_openrouter())},
+                    {"role": "user", "content": _or_redact(_build_history_prompt(message, project_path))}]
+        send_sse("thinking", f"*OpenRouter free backup, read-only ({len(tools)} tools)*")
+        log.info(f"[OPENROUTER] start key={_orf.mask_key(key)} tools={len(tools)} "
+                 f"system_len={len(messages[0]['content'])} prompt_len={len(messages[1]['content'])}")
+        retried = set()
+        rnd = 0
+        while rnd < OPENROUTER_MAX_ROUNDS:
+            last = rnd == OPENROUTER_MAX_ROUNDS - 1
+            body = _orf.build_body(model, messages, tools, tool_choice="none" if last else None)
+            if not price_cap:
+                body = _orf.without_price_cap(body)
+            before = len(shown[0])
+            fresh[0] = True
+            res, status, hdrs = _orf.chat(body, key, on_text, on_reasoning, timeout=OPENROUTER_TIMEOUT)
+            if res.error is None and status == 200 and not res.done:
+                # A dropped stream is a transient upstream failure (one retry
+                # if nothing was shown yet, then hand on), not a setup problem.
+                res.error = {"code": 502, "message": "the stream ended before the reply was complete"}
+            if res.error is not None or status != 200:
+                info = _orf.classify_error(status, res.error, hdrs)
+                kind = info["kind"]
+                log.warning(f"[OPENROUTER] round={rnd + 1} model={model} status={status} kind={kind} "
+                            f"msg={str(info.get('message'))[:200]!r}")
+                if len(shown[0]) == before:           # nothing shown this round: safe to retry
+                    if kind in ("unavailable", "upstream") and model != router_model and "unpin" not in retried:
+                        retried.add("unpin")
+                        model = router_model          # let the router pick another free model
+                        continue
+                    if (kind == "unavailable" and price_cap and "cap" not in retried
+                            and re.search(r"price", str(info.get("message") or ""), re.I)):
+                        retried.add("cap")
+                        price_cap = False
+                        log.warning("[OPENROUTER] no endpoint under the zero price cap; retrying this "
+                                    "turn without the cap (model id is still a free one)")
+                        continue
+                    if kind == "rate":
+                        left = _orf.daily_left(_orf.fetch_key_info(key))
+                        if left == 0 or (left is None
+                                         and _orf.requests_today() >= _orf.FREE_DAILY_REQUESTS):
+                            info.update(kind="daily", resets_at=_orf.next_utc_midnight())
+                            kind = "daily"
+                    if kind in ("upstream", "minute", "rate") and kind not in retried:
+                        wait = float(info.get("retry_after") or 3.0)
+                        if wait <= 20:
+                            retried.add(kind)
+                            send_sse("thinking", f"*OpenRouter is busy; trying again in {wait:.0f}s*")
+                            _or_sleep(wait)
+                            continue
+                problem = info
+                break
+            u = res.usage or {}
+            in_tok += int(u.get("prompt_tokens") or 0)
+            out_tok += int(u.get("completion_tokens") or 0)
+            if think[0].strip():
+                send_sse("thinking", think[0].strip()[:300])
+                think[0] = ""
+            if res.model and res.model not in answered_by:
+                answered_by.append(res.model)
+                send_sse("thinking", f"*Answering on {res.model}*")
+                log.info(f"[OPENROUTER] round={rnd + 1} model={res.model}")
+            if model == router_model and res.model != router_model and _orf.is_free_model(res.model):
+                model = res.model                     # stay on the model the router picked
+            calls = [] if last else res.tool_calls
+            if not calls:
+                final_text = res.text
+                if res.finish_reason == "length":
+                    tail = "\n\n(The free model hit its reply length limit, so this answer may be cut short.)"
+                    on_text(tail)
+                    final_text += tail
+                break
+            messages.append({"role": "assistant", "content": res.text or None, "tool_calls": calls})
+            for tc in calls:
+                name = tc["function"]["name"]
+                args = _orf.parse_arguments(tc["function"]["arguments"])
+                label = _TOOL_LABELS.get(name, name.replace("_", " ").title())
+                raw_d = str(args.get("query") or args.get("url") or args.get("path") or "")
+                detail = Path(raw_d).name if name == "read_file" and raw_d else raw_d[:60]
+                send_sse("thinking", f"{label}{' ' + detail if detail else ''}")
+                sig = (name, json.dumps(args, sort_keys=True, default=str))
+                if sig in seen:
+                    result = ("DUPLICATE CALL BLOCKED: you already ran this exact call this turn and "
+                              "got: " + seen[sig] + " Use what you have or try something different.")
+                else:
+                    _note_tool_use(name)
+                    try:
+                        result = str(_or_run_tool(name, args, project_path))
+                    except Exception as e:
+                        result = f"Tool error: {e}"
+                    seen[sig] = result.replace("\n", " ").strip()[:160]
+                if len(result) > OPENROUTER_MAX_TOOL_CHARS:
+                    cut = len(result) - OPENROUTER_MAX_TOOL_CHARS
+                    result = result[:OPENROUTER_MAX_TOOL_CHARS] + f"\n\n[... {cut} characters truncated ...]"
+                if rnd + 2 >= OPENROUTER_MAX_ROUNDS:
+                    result += ("\n\nSYSTEM: your next reply is your last. Answer the Captain now with "
+                               "what you have; no more tools.")
+                preview = result.replace("\n", " ").strip()[:90]
+                if preview:
+                    send_sse("thinking", f"  → {preview}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+            rnd += 1
+
+    if think[0].strip():
+        send_sse("thinking", think[0].strip()[:300])
+    handed_off = False
+    if problem is not None:
+        kind = problem.get("kind", "other")
+        if kind == "nokey":
+            reason = ("OpenRouter has no API key yet. It is free with no card: create one at "
+                      f"{_orf.KEYS_PAGE} and add OPENROUTER_API_KEY=<key> to the hermes .env")
+        else:
+            reason = _orf.plain_reason(problem)
+        unreachable = kind == "other" and not problem.get("code")
+        if problem.get("hold"):
+            _openrouter_set_hold(reason)
+        elif kind in _OR_SHORT_HOLDS:
+            _openrouter_set_hold(reason, _OR_SHORT_HOLDS[kind])
+        elif unreachable:
+            _openrouter_set_hold("OpenRouter could not be reached", 5 * 60)
+        is_limit = kind in _OR_LIMIT_KINDS
+        lim = {"kind": kind, "resets_at": problem.get("resets_at") if is_limit else None,
+               "label": "connection problem" if unreachable else _OR_LIMIT_LABEL.get(kind, "request error"),
+               "no_mark": not is_limit}
+        if _failover.claim_limit(lim):
+            handed_off = True
+        else:
+            note = f"{chr(10) * 2 if shown[0] else ''}{reason}."
+            send_sse("token", note)
+            final_text = note.strip()
+    elif not final_text.strip():
+        note = "The free OpenRouter model finished without an answer. Work is incomplete."
+        send_sse("token", ("\n\n" if shown[0] else "") + note)
+        final_text = ""
+
+    if problem is None and final_text.strip():
+        # Save what the Captain saw, every round of it, tagged so later turns
+        # quote it as an unverified backup reply rather than Data's own words.
+        conversation_history.append({"role": "user", "content": message})
+        conversation_history.append({"role": "assistant", "content": shown[0].strip(),
+                                     "source": "openrouter"})
+        if len(conversation_history) > MAX_HISTORY:
+            del conversation_history[:-MAX_HISTORY]
+        _save_history(conversation_history)
+        _session_turns += 1
+
+    log.info(f"[OPENROUTER] done models={answered_by} problem={problem and problem.get('kind')} "
+             f"handed_off={handed_off} in={in_tok} out={out_tok}")
+    usage_meta = _empty_usage_meta(pid)
+    usage_meta.update({
+        "input_tokens": in_tok, "output_tokens": out_tok,
+        "models": [{"model": answered_by[-1] if answered_by else router_model,
+                    "input_tokens": in_tok, "output_tokens": out_tok,
+                    "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0}],
+    })
+    _log_usage(usage_meta, message)
+    send_sse("meta", json.dumps(usage_meta))
+    send_sse("done", "")
+
+
 def _provider_runner(provider_id: str):
     """Return the streaming runner function for a provider id."""
     # Dynamically-pulled local models register as "ollama:<model>" providers
@@ -10150,6 +11748,7 @@ def _provider_runner(provider_id: str):
         "codex-mini":        ask_codex_cli_stream,  # same runner; legacy id for fast tier
         "gemini":            ask_gemini_cli_stream,
         "grok":              ask_grok_cli_stream,
+        "openrouter":        ask_openrouter_stream,  # free backup, read-only
         "ollama":            ask_ollama_stream,
         "ollama-small":      ask_ollama_stream,     # same runner; model read from PROVIDERS[active]['model']
     }.get(provider_id, ask_hermes_cli_stream)
@@ -10296,19 +11895,23 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
         _provider_override.id = provider_id
     answered = provider_id
 
+    # Auto turns pass the Auto chain, so a turn that runs out keeps going on
+    # the next model Auto would pick, down to the free backups.
     def _run(pid, run_sse):
         return _failover.run_turn(
             pid, message, project_path, run_sse,
-            runner_for=_provider_runner,
+            runner_for=_auto_takeover_runner if auto else _provider_runner,
             set_provider=_set_provider,
             provider_available=_provider_available,
             history=conversation_history,
             save_history=lambda: _save_history(conversation_history),
             announce=announce,
-            default_provider=ACTIVE_PROVIDER) or pid
+            default_provider=ACTIVE_PROVIDER,
+            next_for=_auto_handoff_target if auto else None) or pid
     try:
         retry = (auto and route.get("_auto_tier") in (_auto_router.LIGHT, _auto_router.MID)
-                 and bool(_router_settings().get("escalation", True)))
+                 and bool(_router_settings().get("escalation", True))
+                 and not route.get("_no_retry"))
         if not retry:
             answered = _run(provider_id, sse)
             return answered
@@ -10971,12 +12574,52 @@ _session_turns = 0   # increments each exchange this session; starts at 0 so the
 _active_cli_procs: dict = {}
 _active_cli_procs_lock = threading.Lock()
 
+def _cli_spawn_kwargs(posix: bool | None = None) -> dict:
+    """Popen keyword arguments for every chat-brain CLI subprocess.
+    Windows: no console window. macOS/Linux: a new session, so the child leads
+    its own process group and _kill_proc_tree can killpg it cleanly. Without
+    it the child shares the bridge's group (the Mac app window starts the
+    bridge as a group leader), and killing "the child's group" kills DATA."""
+    posix = (os.name != "nt") if posix is None else posix
+    if posix:
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+def _kill_posix_tree(proc, pid: int) -> None:
+    """POSIX half of _kill_proc_tree. killpg only when the child leads a group
+    that is NOT the bridge's own; otherwise kill its descendants one by one
+    (psutil, when present) and then the child itself."""
+    import signal as _signal
+    try:
+        pgid = os.getpgid(pid)
+    except Exception:
+        pgid = None
+    if pgid is not None and pgid != os.getpgrp():
+        os.killpg(pgid, _signal.SIGKILL)
+        return
+    if pgid is not None:
+        log.warning(f"[proc-tree-kill] pid={pid} shares the bridge's process group; "
+                    f"killing its tree without killpg")
+    if psutil is not None:
+        try:
+            for child in psutil.Process(pid).children(recursive=True):
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    proc.kill()
+
+
 def _kill_proc_tree(proc) -> None:
     """Force-kill a CLI subprocess AND its descendants. claude.exe spawns its
     own child processes (tool runners, MCP servers, Bash subshells, etc.) —
     a plain proc.kill() only takes out the parent, leaving the children to
     keep looping in the background. On Windows we use `taskkill /F /T /PID`
-    to walk the tree; on POSIX we fall back to killpg of the proc group."""
+    to walk the tree; on POSIX we killpg the child's own process group (see
+    _cli_spawn_kwargs), never the bridge's."""
     if proc is None:
         return
     try:
@@ -11001,9 +12644,8 @@ def _kill_proc_tree(proc) -> None:
                 startupinfo=si,
             ).wait(timeout=5)
         else:
-            import signal as _signal
             try:
-                os.killpg(os.getpgid(pid), _signal.SIGKILL)
+                _kill_posix_tree(proc, pid)
             except Exception:
                 proc.kill()
     except Exception as ex:
@@ -12392,6 +14034,33 @@ def build_skills_full() -> dict:
     return {"categories": categories}
 
 
+def _is_network_path(value) -> bool:
+    r"""True for a network share or device path (\\host\share, //host/share,
+    \\?\UNC\..., \\.\pipe\..., file:). Even checking whether one exists
+    makes Windows sign in to that server and hand over this account's password
+    hash. Long-path forms of a local drive (\\?\C:\...) and WSL are local."""
+    t = str(value or "").strip().strip('"').replace("\\", "/")
+    if t.lower().startswith("file:"):
+        return True
+    if not t.startswith("//"):
+        return False
+    low = t.lower()
+    if re.match(r"^//[?.]/[a-z]:(/|$)", low) or low.startswith(("//wsl$/", "//wsl.localhost/")):
+        return False
+    return True
+
+
+def _query_has_network_path(raw_path: str) -> bool:
+    """True when any query value in a request path is a network path. An
+    <img> in a model's reply can send a GET with no click, so every GET route
+    that takes a path is covered here before it touches the filesystem."""
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw_path).query)
+    except Exception:
+        return False
+    return any(_is_network_path(v) for vals in qs.values() for v in vals)
+
+
 # ── HTTP handler ──────────────────────────────────────────
 class Handler(BaseHTTPRequestHandler):
 
@@ -12558,6 +14227,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/console/terminal" or spec["mode"] == "terminal":
             ok, msg = cli_console.open_terminal(argv, spec["family"])
             log.info(f"[console] terminal {'opened' if ok else 'FAILED'} for {spec['label']!r}")
+            if ok and spec["family"] == "gemini" and spec["action"] == "login":
+                _agy_watch_sign_in()
             self._json({"terminal": True, "ok": ok, "message": msg,
                         "label": spec["label"], "family": spec["family"]})
             return
@@ -12619,7 +14290,48 @@ class Handler(BaseHTTPRequestHandler):
                 sess.stop()
                 break
 
+    def _browse_folder(self) -> None:
+        """Open the native folder picker and return the chosen path. POST only:
+        an <img> in a model's reply can fire a GET, and this blocks a thread
+        on a desktop dialog for up to two minutes."""
+        try:
+            # FolderBrowserDialog opens behind the browser unless we give it
+            # an owner window flagged TopMost — otherwise the user sees the
+            # button "do nothing" while a hidden dialog blocks the thread.
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
+                "Add-Type -AssemblyName System.Drawing | Out-Null;"
+                "$owner = New-Object System.Windows.Forms.Form;"
+                "$owner.TopMost = $true;"
+                "$owner.ShowInTaskbar = $false;"
+                "$owner.Opacity = 0;"
+                "$owner.Size = New-Object System.Drawing.Size(1,1);"
+                "$owner.StartPosition = 'CenterScreen';"
+                "$owner.Show(); [System.Windows.Forms.Application]::DoEvents(); $owner.Activate();"
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$d.Description = 'Select Project Folder';"
+                "$d.RootFolder = 'Desktop';"
+                "$d.SelectedPath = [Environment]::GetFolderPath('MyDocuments');"
+                "$d.ShowNewFolderButton = $false;"
+                "$result = $d.ShowDialog($owner);"
+                "$owner.Close();"
+                "if ($result -eq 'OK') { Write-Output $d.SelectedPath }"
+            )
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                capture_output=True, text=True, timeout=120
+            )
+            chosen = result.stdout.strip()
+            self._json({"path": chosen})
+        except subprocess.TimeoutExpired:
+            self._json({"path": ""})
+        except Exception as e:
+            self._json({"error": str(e)}, 500)
+
     def do_GET(self):
+        if _query_has_network_path(self.path):
+            self._json({"error": "network share and device paths are not served"}, 400)
+            return
         import agent_profiles
         if agent_profiles.handle_http(self, globals()):
             return
@@ -12802,39 +14514,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(dict(_agent_status))
 
         elif path == "/browse":
-            try:
-                # FolderBrowserDialog opens behind the browser unless we give it
-                # an owner window flagged TopMost — otherwise the user sees the
-                # button "do nothing" while a hidden dialog blocks the thread.
-                ps = (
-                    "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
-                    "Add-Type -AssemblyName System.Drawing | Out-Null;"
-                    "$owner = New-Object System.Windows.Forms.Form;"
-                    "$owner.TopMost = $true;"
-                    "$owner.ShowInTaskbar = $false;"
-                    "$owner.Opacity = 0;"
-                    "$owner.Size = New-Object System.Drawing.Size(1,1);"
-                    "$owner.StartPosition = 'CenterScreen';"
-                    "$owner.Show(); [System.Windows.Forms.Application]::DoEvents(); $owner.Activate();"
-                    "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                    "$d.Description = 'Select Project Folder';"
-                    "$d.RootFolder = 'Desktop';"
-                    "$d.SelectedPath = [Environment]::GetFolderPath('MyDocuments');"
-                    "$d.ShowNewFolderButton = $false;"
-                    "$result = $d.ShowDialog($owner);"
-                    "$owner.Close();"
-                    "if ($result -eq 'OK') { Write-Output $d.SelectedPath }"
-                )
-                result = subprocess.run(
-                    ["powershell", "-NoProfile", "-STA", "-Command", ps],
-                    capture_output=True, text=True, timeout=120
-                )
-                chosen = result.stdout.strip()
-                self._json({"path": chosen})
-            except subprocess.TimeoutExpired:
-                self._json({"path": ""})
-            except Exception as e:
-                self._json({"error": str(e)}, 500)
+            # POST only (see _browse_folder).
+            self._json({"error": "use POST /browse"}, 405)
 
         elif path == "/project":
             self._json({
@@ -13311,12 +14992,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"content": content})
 
         elif path == "/open":
-            target = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('path', [None])[0]
-            if target and Path(target).exists():
-                os.startfile(target)
-                self._json({"opened": target})
-            else:
-                self._json({"error": "path not found"}, 404)
+            # POST only: a GET can be fired by an <img> or a link in a model's
+            # reply, and this launches whatever the path points at.
+            self._json({"error": "use POST /open with a JSON body {\"path\": ...}"}, 405)
 
         elif path.startswith("/offline/"):
             import offline_archive
@@ -13724,6 +15402,24 @@ class Handler(BaseHTTPRequestHandler):
 
         # Auth gate (same as do_GET). Static files are GET-only so no carve-out needed.
         if not self._check_auth():
+            return
+
+        # ── /open: launch a file or folder the Captain clicked. POST only, so
+        # an image or link inside a model reply can never trigger it.
+        if path == "/open":
+            try:
+                target = (json.loads(body or b"{}") or {}).get("path")
+            except Exception:
+                target = None
+            if target and not _is_network_path(target) and Path(target).exists():
+                os.startfile(target)
+                self._json({"opened": target})
+            else:
+                self._json({"error": "path not found"}, 404)
+            return
+
+        if path == "/browse":
+            self._browse_folder()
             return
 
         # ── /open-external: outside links go to the default browser ──

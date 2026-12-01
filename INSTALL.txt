@@ -134,8 +134,11 @@ have installed and log in to with YOUR OWN account. Pick one:
   * GPT-5 Codex  - your ChatGPT subscription
         npm i -g @openai/codex     then:  codex login
 
-  * Gemini  - Google account / free tier
-        npm i -g @google/gemini-cli   (log in on first run)
+  * Gemini 4 Hydrogen  - free with a personal Google account
+        Antigravity CLI, Google's official installer (no Node.js needed):
+          Windows:      irm https://antigravity.google/cli/install.ps1 | iex
+          Mac / Linux:  curl -fsSL https://antigravity.google/cli/install.sh | bash
+        then run  agy  once and sign in (or type  gemini login  in a DATA chat)
 
   * Grok Build  - xAI, needs a SuperGrok or X Premium+ subscription
         Windows PowerShell:  irm https://x.ai/cli/install.ps1 | iex

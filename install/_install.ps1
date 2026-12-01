@@ -70,16 +70,19 @@ if (Get-Command npm -ErrorAction SilentlyContinue) {
 
 # 3. Check for an AI provider CLI
 $providers = @()
-foreach ($p in @("claude", "codex", "gemini", "grok", "ollama")) {
+foreach ($p in @("claude", "codex", "agy", "grok", "ollama")) {
     if (Get-Command $p -ErrorAction SilentlyContinue) { $providers += $p }
 }
+# The Antigravity CLI (DATA's Gemini brain) installs to %LOCALAPPDATA%\agy\bin,
+# which also only reaches PATH in a new terminal.
+if (($providers -notcontains "agy") -and (Test-Path "$env:LOCALAPPDATA\agy\bin\agy.exe")) { $providers += "agy" }
 # Grok Build's installer puts grok.exe in %USERPROFILE%\.grok\bin, which only
 # reaches PATH in a new terminal.
 if (($providers -notcontains "grok") -and (Test-Path "$env:USERPROFILE\.grok\bin\grok.exe")) { $providers += "grok" }
 if ($providers.Count -gt 0) {
     Write-Host "  [OK] AI provider(s) found: $($providers -join ', ')"
 } else {
-    Write-Host "  [!!] No AI provider CLI found (claude / codex / gemini / grok / ollama)." -ForegroundColor Yellow
+    Write-Host "  [!!] No AI provider CLI found (claude / codex / agy / grok / ollama)." -ForegroundColor Yellow
     Write-Host "      The dashboard will load, but chat needs one. Recommended:"
     Write-Host "      https://docs.claude.com/en/docs/claude-code"
     Write-Host "      NOTE: install the Claude Code COMMAND-LINE tool, not the" -ForegroundColor Yellow

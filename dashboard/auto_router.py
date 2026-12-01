@@ -2,6 +2,8 @@
 
 Picks the cheapest model the user already pays for (or runs locally) that is
 strong enough for one chat message, and explains the choice in plain words.
+When every subscription model is out (usage limits, signed out), a free
+backup answers instead: a free cloud tier first, then a local model.
 See docs/SPEC_auto_router.md, Sections 6 and 9.2.
 
 This module is deliberately pure. It imports nothing from the bridge: the
@@ -23,8 +25,8 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Iterable, Optional
 
-ROUTER_VERSION = "1.2.0"
-BUILTIN_CATALOG_VERSION = "builtin-2026-11-23"
+ROUTER_VERSION = "1.4.0"
+BUILTIN_CATALOG_VERSION = "builtin-2026-11-29"
 
 # ── Tiers ────────────────────────────────────────────────────────────────────
 LIGHT, MID, TOP = "light", "mid", "top"
@@ -591,9 +593,14 @@ DEFAULT_SETTINGS = {
     "escalation": True,
     "auto_effort": True,             # pick the effort level when Effort is on Auto
     "allow_step_down_on_limit": False,
+    "free_fallback": True,           # free backups when every subscription is out
     "sticky_minutes": 10,
     "show_model_names": False,
 }
+
+# Settings that are plain true/false switches.
+BOOL_SETTINGS = ("triage", "escalation", "auto_effort", "allow_step_down_on_limit",
+                 "free_fallback", "show_model_names")
 
 
 def normalize_settings(raw: Optional[dict]) -> dict:
@@ -618,7 +625,7 @@ def normalize_settings(raw: Optional[dict]) -> dict:
     if isinstance(mo, dict):
         s["model_overrides"] = {str(k): v for k, v in mo.items()
                                 if v in ("fast", "standard", "strongest", "off")}
-    for key in ("triage", "escalation", "auto_effort", "allow_step_down_on_limit", "show_model_names"):
+    for key in BOOL_SETTINGS:
         if isinstance(raw.get(key), bool):
             s[key] = raw[key]
     if raw.get("triage_backend") in ("auto", "local", "claude"):
@@ -670,7 +677,7 @@ def validate_settings(raw) -> tuple:
                 errors.append(f"allowed.{pid} must be true or false")
             elif key == "model_overrides" and v not in ("fast", "standard", "strongest", "off"):
                 errors.append(f"model_overrides.{pid} must be fast, standard, strongest or off")
-    for key in ("triage", "escalation", "auto_effort", "allow_step_down_on_limit", "show_model_names"):
+    for key in BOOL_SETTINGS:
         if key in raw and not isinstance(raw[key], bool):
             errors.append(f"{key} must be true or false")
     if "triage_backend" in raw and raw["triage_backend"] not in ("auto", "local", "claude"):
@@ -690,6 +697,13 @@ BUILTIN_TIERS = {
     "claude-cli": TOP, "claude-cli-opus-5": TOP, "claude-cli-opus-48": TOP,
     "claude-cli-sonnet": MID, "claude-cli-haiku": LIGHT,
     "codex": TOP, "codex-sol": MID, "codex-luna": LIGHT, "codex-mini": LIGHT,
+    # Gemini Hydrogen on Antigravity's free tier. Rated Standard, and only ever
+    # used by Auto as a free backup (see the backup pass in select()).
+    "gemini": MID,
+    # OpenRouter's free router (openrouter/free): a random free model that can
+    # call tools. Rated Standard, used only as a read-only free backup after
+    # Gemini and before the local model.
+    "openrouter": MID,
     "ollama": LIGHT, "ollama-small": LIGHT,
 }
 
@@ -750,10 +764,15 @@ COPY = {
     "limit.cross":       ("{family} is busy", "{family} has reached its usage limit, so another service answered at the same level."),
     "limit.up":          ("next level up", "No model at the usual level was available, so the next stronger one answered."),
     "limit.down":        ("usage limits", "Stronger models were at their usage limits, so a lighter one answered as you allowed in Settings."),
+    "limit.free":        ("free backup", "Your subscription models are at their usage limits, so a free model answered instead."),
+    "limit.local":       ("local backup", "Your subscription models are at their usage limits, so the model on this computer answered. It can read and explain, but it cannot change files or send anything."),
+    "backup.free":       ("free model", "None of your subscription models can take this right now, so a free model answered."),
+    "backup.local":      ("local model", "No cloud model can take this right now, so the model on this computer answered. It can read and explain, but it cannot change files or send anything."),
     "fallback_default":  ("your home model", "No model at the right level was available, so your home model answered."),
 }
 
-FAMILY_LABELS = {"claude": "Claude", "codex": "ChatGPT", "ollama": "Your local model"}
+FAMILY_LABELS = {"claude": "Claude", "codex": "ChatGPT", "gemini": "Gemini", "openrouter": "OpenRouter",
+                 "ollama": "Your local model"}
 
 
 def reason_copy(code: str, family: str = "") -> tuple:
@@ -810,6 +829,7 @@ class Decision:
     router_version: str = ROUTER_VERSION
     decided_ms: int = 0
     effort: str = "high"             # suggested effort level (used only when Effort is on Auto)
+    backup: bool = False             # a free backup answered because no subscription could
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -1384,21 +1404,84 @@ def _usable(c: dict, d: Decision, settings: dict) -> tuple:
         return False, "cannot read attachments"
     if c.get("local") and (cats & (LOCKED | {"vision", "code_change", "health_legal"})):
         return False, "local models do not take this kind of task"
-    if c.get("read_only_ok") is False and not cats <= {"chat", "lookup", "rewrite", "writing"}:
+    # Only turns below the top tier run read-only (spec 6.9), so a model that
+    # cannot enforce read-only is limited to text work there. At the top tier
+    # it runs with full tools, so the limit does not apply.
+    if (c.get("read_only_ok") is False and _candidate_tier(c, settings) != TOP
+            and not cats <= {"chat", "lookup", "rewrite", "writing"}):
         return False, "cannot run read-only"
     return True, ""
 
 
+# ── Free backups ────────────────────────────────────────────────────────────
+# When no subscription model can take a turn (usage limits, signed out, not
+# installed), Auto hands it to a free model instead of stopping: free cloud
+# tiers first (candidates marked "reserve": Gemini Hydrogen, then OpenRouter's
+# free models), then a model on this computer. Free backups are never used while a subscription
+# model can answer, and never for a task they cannot do: a read-only model
+# never takes a task that changes something.
+_DOING = frozenset({"action", "code_change", "release"})
+
+
+def _backup_usable(c: dict, d: Decision, settings: dict) -> tuple:
+    """(ok, why_not) for a free backup. Looser than _usable on topic, because a
+    careful answer from a backup beats no answer at all, but strict on what the
+    model can do."""
+    pid = c.get("pid", "")
+    if not c.get("eligible", False):
+        return False, c.get("why_not") or "not available"
+    if settings["allowed"].get(pid) is False:
+        return False, "turned off in Auto settings"
+    if _candidate_tier(c, settings) is None:
+        return False, "not rated"
+    cats = set(d.categories) | {d.category}
+    if "vision" in cats and not c.get("vision", False):
+        return False, "cannot read attachments"
+    if cats & _DOING and (c.get("local") or not c.get("acts", False)):
+        return False, "cannot make changes"
+    full_tools = bool(c.get("acts")) and not c.get("local") and d.min_tier == TOP
+    if (c.get("read_only_ok") is False and not full_tools
+            and not cats <= {"chat", "lookup", "rewrite", "writing"}):
+        return False, "cannot run read-only"
+    return True, ""
+
+
+def _limited_skip(c: dict) -> bool:
+    why = str(c.get("why_not") or "").lower()
+    return bool(c.get("limited")) or "limit" in why or "100%" in why
+
+
+def _pick_backup(d: Decision, candidates: list, settings: dict, skipped: list) -> Optional[dict]:
+    """The best free backup that can take this turn: free cloud tiers before
+    local models, then each candidate's backup_rank."""
+    pool = [c for c in candidates if c.get("reserve") or c.get("local")]
+    pool.sort(key=lambda c: (1 if c.get("local") else 0,
+                             int(c.get("backup_rank") if c.get("backup_rank") is not None else 99),
+                             str(c.get("pid"))))
+    for c in pool:
+        ok, why = _backup_usable(c, d, settings)
+        if ok:
+            return c
+        if c.get("reserve"):
+            skipped.append({"pid": c.get("pid"), "why_not": why})
+    return None
+
+
 def select(d: Decision, candidates: Iterable[dict], ctx: RouteContext) -> Decision:
-    """Pick a model at the floor tier (or the next one up) from candidates."""
+    """Pick a model at the floor tier (or the next one up) from candidates.
+    Candidates marked "reserve" are free backups: they are left out of the
+    normal pass and tried only when no subscription model can answer."""
     settings = normalize_settings(ctx.settings)
     now = ctx.now if ctx.now is not None else time.time()
     prev = ctx.prev if isinstance(ctx.prev, dict) else None
     warm_pid = prev.get("provider_id") if (prev and _sticky_active(prev, settings, now)) else None
     home_family = provider_family(ctx.home_provider) if ctx.home_provider else ""
+    candidates = list(candidates or ())
 
     usable, skipped = [], []
-    for c in candidates or ():
+    for c in candidates:
+        if c.get("reserve"):
+            continue                  # free backups wait for the backup pass
         ok, why = _usable(c, d, settings)
         if ok:
             usable.append(c)
@@ -1435,6 +1518,21 @@ def select(d: Decision, candidates: Iterable[dict], ctx: RouteContext) -> Decisi
             if at:
                 chosen, fallback = at[0], "limit.down"
                 break
+    if chosen is None and settings["free_fallback"]:
+        backup = _pick_backup(d, candidates, settings, skipped)
+        if backup is not None:
+            subs_limited = any(not c.get("reserve") and not c.get("local") and not c.get("eligible", False)
+                               and _limited_skip(c) for c in candidates)
+            code = ("limit." if subs_limited else "backup.") + ("local" if backup.get("local") else "free")
+            d.provider_id = backup.get("pid")
+            d.family = backup.get("family") or provider_family(d.provider_id)
+            d.tier = _candidate_tier(backup, settings)
+            d.backup = True
+            d.cache_warm = bool(warm_pid and backup.get("pid") == warm_pid)
+            d.limited_family = home_family if (subs_limited and home_family) else None
+            d.fallback = d.reason_code = code
+            d.reason_text = reason_copy(code)[1]
+            return d
     if chosen is None:
         d.provider_id = ctx.home_provider or None
         d.family = provider_family(ctx.home_provider) if ctx.home_provider else None
@@ -1466,6 +1564,32 @@ def select(d: Decision, candidates: Iterable[dict], ctx: RouteContext) -> Decisi
     return d
 
 
+def reselect(prior: dict, candidates: Iterable[dict], ctx: RouteContext,
+             exclude_families: Iterable[str] = ()) -> Decision:
+    """Replacement model for an Auto turn whose model hit its usage limit
+    partway through. `prior` holds the turn's recorded floor and categories
+    (min_tier, category, categories, rule_hits, route_reason); families in
+    `exclude_families` already ran out this turn. Same rules as the first
+    pick: the same level or higher first, then a free backup. provider_id is
+    None when nothing can take over (the home model is never a handoff
+    target, since it may be the one that just ran out)."""
+    prior = prior if isinstance(prior, dict) else {}
+    floor = prior.get("min_tier") if prior.get("min_tier") in TIER_RANK else TOP
+    reason = prior.get("route_reason") if prior.get("route_reason") in COPY else "unclear.safe"
+    d = Decision(min_tier=floor, tier=floor, category=str(prior.get("category") or "unclear"),
+                 categories=[str(c) for c in prior.get("categories") or []],
+                 rule_hits=[str(r) for r in prior.get("rule_hits") or []], reason_code=reason)
+    skip = {str(f) for f in exclude_families or ()}
+    pool = [{**c, "eligible": False, "why_not": "reached its usage limit this turn", "limited": True}
+            if c.get("family") in skip else c for c in candidates or ()]
+    d = select(d, pool, ctx)
+    if d.fallback == "fallback_default":
+        d.provider_id = d.family = None
+    else:
+        d.effort = pick_effort(d.min_tier if d.backup else d.tier, list(d.categories) + [d.category])
+    return d
+
+
 def decide(ctx: RouteContext, candidates: Optional[Iterable[dict]] = None) -> Decision:
     """Full decision. With rules_only or no candidates, returns the floor
     without choosing a model (shadow mode)."""
@@ -1473,8 +1597,10 @@ def decide(ctx: RouteContext, candidates: Optional[Iterable[dict]] = None) -> De
     d = plan(ctx)
     if not ctx.rules_only and candidates is not None:
         d = select(d, candidates, ctx)
-    d.effort = pick_effort(d.tier, list(d.categories) + [d.category], d.triage,
-                           retry=ctx.min_tier is not None)
+    # A free backup standing in for a stronger model thinks as hard as the
+    # work needs, not as its own rating would suggest.
+    d.effort = pick_effort(d.min_tier if d.backup else d.tier, list(d.categories) + [d.category],
+                           d.triage, retry=ctx.min_tier is not None)
     d.decided_ms = int((time.perf_counter() - t0) * 1000)
     return d
 

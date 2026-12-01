@@ -4,7 +4,8 @@
 # install via npm, so Node.js is the shared prerequisite. This script makes
 # installing one or more of them one-click:
 #
-#   1. Grok Build is not on npm: run xAI's official PowerShell installer.
+#   1. Grok Build and the Antigravity CLI are not on npm: run each vendor's
+#      official PowerShell installer (xAI, Google).
 #   2. Ensure Node.js LTS is present (winget; falls back to the official MSI).
 #   3. For each requested npm CLI, npm install -g <package>.
 #   4. Report status. The ONE thing it can't do is sign you in -- you run the
@@ -15,7 +16,10 @@
 #
 #   claude  -> @anthropic-ai/claude-code  (Anthropic Claude Code)   bin: claude
 #   codex   -> @openai/codex              (OpenAI Codex CLI)        bin: codex
-#   gemini  -> @google/gemini-cli         (Google Gemini CLI)       bin: gemini
+#   gemini  -> https://antigravity.google/cli/install.ps1 (Google Antigravity
+#             CLI, runs Gemini 4 Hydrogen on the free tier)            bin: agy
+#             (installs to %LOCALAPPDATA%\agy\bin and adds it to the user PATH;
+#             Google retired free sign-ins on the old npm Gemini CLI in 2026)
 #   grok    -> https://x.ai/cli/install.ps1 (xAI Grok Build)        bin: grok
 #             (installs to %USERPROFILE%\.grok\bin and adds it to the user PATH)
 #
@@ -57,7 +61,7 @@ function Find-Npm {
 $CATALOG = @{
     "claude" = @{ pkg = "@anthropic-ai/claude-code"; bin = "claude"; name = "Claude Code (Anthropic)"; login = "type 'claude', then '/login'" }
     "codex"  = @{ pkg = "@openai/codex";             bin = "codex";  name = "Codex CLI (OpenAI)";      login = "type 'codex', then sign in when prompted" }
-    "gemini" = @{ pkg = "@google/gemini-cli";        bin = "gemini"; name = "Gemini CLI (Google)";     login = "type 'gemini', then sign in when prompted" }
+    "gemini" = @{ pkg = $null; script = "https://antigravity.google/cli/install.ps1"; bin = "agy"; name = "Antigravity CLI (Google Gemini)"; login = "type 'agy' and sign in with a personal Google account (free tier: Gemini 4 Hydrogen)" }
     "grok"   = @{ pkg = $null; script = "https://x.ai/cli/install.ps1"; bin = "grok"; name = "Grok Build (xAI)"; login = "type 'grok login' and sign in with your SuperGrok or X Premium+ account" }
 }
 
@@ -71,6 +75,16 @@ function Find-Grok {
         (Join-Path $homeDir "bin\grok.exe"),
         "$env:LOCALAPPDATA\Microsoft\WinGet\Links\grok.exe"
     )) { if (Test-Path $p) { return $p } }
+    return $null
+}
+
+# The Antigravity CLI lands in %LOCALAPPDATA%\agy\bin; the installer adds it
+# to the USER PATH, which this session does not see yet.
+function Find-Agy {
+    $c = Find-Cmd "agy"
+    if ($c) { return $c }
+    $p = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
+    if (Test-Path $p) { return $p }
     return $null
 }
 
@@ -91,23 +105,28 @@ Say ("Requested CLIs: " + ($requested -join ", ")) "Gray"
 $ok = @()
 $pending = @()
 
-# Grok Build first: it does not need Node.js, so a Node failure below can't
-# block it. Runs xAI's official installer in a child PowerShell so anything it
-# does to its own session (exit, scope changes) stays contained.
-if ($requested -contains "grok") {
-    $requested = @($requested | Where-Object { $_ -ne "grok" })
-    if (Find-Grok) {
-        Say "Grok Build (xAI) is already installed -- skipping." "Green"
+# Script-installed CLIs first (Grok Build, Antigravity): they do not need
+# Node.js, so a Node failure below can't block them. Each vendor's official
+# installer runs in a child PowerShell so anything it does to its own session
+# (exit, scope changes) stays contained.
+$SCRIPT_FINDERS = @{ "grok" = ${function:Find-Grok}; "gemini" = ${function:Find-Agy} }
+foreach ($sid in @("grok", "gemini")) {
+    if ($requested -notcontains $sid) { continue }
+    $requested = @($requested | Where-Object { $_ -ne $sid })
+    $entry = $CATALOG[$sid]
+    $finder = $SCRIPT_FINDERS[$sid]
+    if (& $finder) {
+        Say "$($entry.name) is already installed -- skipping." "Green"
+        continue
+    }
+    Say "Installing $($entry.name) with the official installer..."
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm $($entry.script) | iex" 2>&1 |
+        ForEach-Object { Add-Content -Path $log -Value $_ }
+    if (& $finder) {
+        Say "$($entry.name) installed (will be on PATH in a new terminal)." "Green"; $ok += $sid
     } else {
-        Say "Installing Grok Build (xAI) with the official installer from x.ai..."
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm $($CATALOG['grok'].script) | iex" 2>&1 |
-            ForEach-Object { Add-Content -Path $log -Value $_ }
-        if (Find-Grok) {
-            Say "Grok Build (xAI) installed (will be on PATH in a new terminal)." "Green"; $ok += "grok"
-        } else {
-            Say "Grok Build install did not complete. Run later in PowerShell:  irm https://x.ai/cli/install.ps1 | iex" "Yellow"
-            $pending += "grok"
-        }
+        Say "$($entry.name) install did not complete. Run later in PowerShell:  irm $($entry.script) | iex" "Yellow"
+        $pending += $sid
     }
 }
 

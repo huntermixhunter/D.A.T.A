@@ -64,7 +64,7 @@ FALLBACK = {
 }
 
 FAMILY_LABEL = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "grok": "Grok",
-                "ollama": "Ollama"}
+                "openrouter": "OpenRouter", "ollama": "Ollama"}
 
 # Settings choice for the backup model. "auto" uses FALLBACK above; any other
 # value is a provider id the user picked in Settings.
@@ -74,6 +74,9 @@ CLAUDE_POLL_SECS = 300      # get_usage refresh while idle
 CODEX_POLL_SECS = 60        # session-file scan (cheap)
 CODEX_LOGIN_POLL_SECS = 300
 UNKNOWN_RESET_SECS = 15 * 60  # retry window when a reset time cannot be parsed
+# Most handoffs one Auto turn may make: Claude, ChatGPT, Gemini, OpenRouter,
+# local model.
+MAX_HANDOFFS = 4
 
 
 def family(provider_id: str) -> str | None:
@@ -86,6 +89,8 @@ def family(provider_id: str) -> str | None:
         return "gemini"
     if pid.startswith("grok"):
         return "grok"     # no automatic partner; the Settings backup applies
+    if pid.startswith("openrouter"):
+        return "openrouter"
     if pid.startswith("ollama"):
         return "ollama"   # local and free: never limited, so a safe backup
     return None
@@ -113,9 +118,13 @@ _RESETS_RE = re.compile(
 #   Usage limit reached for all Pro models.
 #   Quota exceeded for quota metric 'Gemini 2.5 Pro Requests' ...
 #   [API Error: ... RESOURCE_EXHAUSTED ...]
+# Antigravity CLI (DATA's Gemini brain since 2026-11-29): the free tier has a
+# weekly quota and rate limit. Its wording is not documented, so this also
+# takes the generic quota / rate-limit / HTTP 429 phrasings.
 _GEMINI_LIMIT_RE = re.compile(
     r"reached your daily [^\n]{0,60}?quota|usage limit reached for all|quota exceeded for quota metric"
-    r"|RESOURCE_EXHAUSTED", re.I)
+    r"|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted|reached|limit)|exhausted (?:your|the) [^\n]{0,40}?quota"
+    r"|(?:weekly|daily) (?:limit|quota)|rate[ _-]?limit(?:ed)?|too many requests|\b429\b", re.I)
 # Grok Build plan limits (checked only against a turn that produced no reply):
 #   rate limit / usage limit reached / quota exceeded / HTTP 429
 _GROK_LIMIT_RE = re.compile(
@@ -704,9 +713,13 @@ _tl = threading.local()
 
 class TurnCtx:
     def __init__(self, provider: str, allow_handoff: bool, can_take: callable,
-                 backup: str | None = None):
+                 pick: callable | None = None,
+                 no_target: str = "no backup model is set for it (Settings, Model)"):
         self.provider = provider
-        self.backup = backup
+        # Chooses the takeover provider. Called after the limit is recorded, so
+        # a chain that reads limited_until() already sees this family as out.
+        self._pick = pick or (lambda p: None)
+        self._no_target = no_target
         self.family = family(provider)
         self.allow_handoff = allow_handoff
         self._can_take = can_take
@@ -720,7 +733,10 @@ class TurnCtx:
         if self.limit is not None:
             return
         self.limit = lim
-        if self.family:
+        # no_mark: the model cannot answer this turn for a reason that is not
+        # a usage limit (a setup problem the runner tracks itself), so hand
+        # the turn on without recording a limit window.
+        if self.family and not lim.get("no_mark"):
             mark_limited(self.family, lim.get("kind", "usage"), lim.get("resets_at"))
         if not self.allow_handoff:
             self.skip_reason = "this turn is already a failover turn"
@@ -728,9 +744,13 @@ class TurnCtx:
         if not enabled():
             self.skip_reason = "failover is switched off in Settings"
             return
-        target = self.backup
+        try:
+            target = self._pick(self.provider)
+        except Exception as e:
+            log.warning(f"[FAILOVER] picking a takeover model failed: {e!r}")
+            target = None
         if not target:
-            self.skip_reason = "no backup model is set for it (Settings, Model)"
+            self.skip_reason = self._no_target
             return
         reason = self._can_take(target)
         if reason:
@@ -752,6 +772,18 @@ def claim_limit_text(text: str) -> bool:
         return False
     lim = match_limit(text, ctx.family)
     if not lim:
+        return False
+    ctx.record_limit(lim)
+    return ctx.handoff_to is not None
+
+
+def claim_limit(lim: dict) -> bool:
+    """Runner hook for a provider that reports its limits as structured
+    errors (OpenRouter) rather than as text: lim is {kind, resets_at, label}
+    plus optional no_mark. Returns True when the turn will be handed off, so
+    the runner should stay quiet about the error."""
+    ctx = current()
+    if ctx is None or not isinstance(lim, dict):
         return False
     ctx.record_limit(lim)
     return ctx.handoff_to is not None
@@ -786,15 +818,17 @@ def _fmt_time(ts: float | None) -> str:
     return f"{dt.strftime('%a %b')} {dt.day}, {clock}"
 
 
-def _handoff_message(ctx: TurnCtx, original: str, from_label: str) -> str:
-    if not ctx.tools and not "".join(ctx.tokens).strip():
+def _handoff_message(limit_label: str, tools: list, said: str, original: str, from_label: str) -> str:
+    """The takeover model's prompt: what the earlier model(s) already did this
+    turn, then the user's own words. Plain original when nothing was done."""
+    said = (said or "").strip()
+    if not tools and not said:
         return original
-    parts = [f"[FAILOVER HANDOFF: {from_label} reached its {ctx.limit.get('label', 'usage limit')} "
+    parts = [f"[FAILOVER HANDOFF: {from_label} reached its {limit_label or 'usage limit'} "
              "partway through the user's request below, so you are taking over the same task."]
-    if ctx.tools:
-        parts.append("Steps it had already taken this turn (oldest first):")
-        parts.extend(f"- {t}" for t in ctx.tools[-40:])
-    said = "".join(ctx.tokens).strip()
+    if tools:
+        parts.append("Steps already taken this turn (oldest first):")
+        parts.extend(f"- {t}" for t in tools[-40:])
     if said:
         parts.append("What it had already written to the user:")
         parts.append(said[-4000:])
@@ -833,31 +867,49 @@ def _tool_line(payload) -> str | None:
 def run_turn(provider_id: str, message: str, project_path: str, sse, *,
              runner_for, set_provider, provider_available, history=None,
              save_history=None, announce: bool = True,
-             default_provider: str | None = None) -> str:
+             default_provider: str | None = None, next_for=None) -> str:
     """Run one turn on `provider_id`, routing around a known limit first and
-    handing the turn to the partner provider if the limit hits mid-turn.
+    handing the turn on if a limit hits mid-turn.
 
     `runner_for(pid)` returns the bridge runner, `set_provider(pid)` pins the
     thread's provider and returns the previous value, `provider_available(pid)`
     says whether its CLI is installed. `default_provider` is the model chosen
     as the default in Settings (see backup_for). Returns the provider that
     answered last.
+
+    `next_for(pid, tried)` is optional. Given the provider that ran out and
+    the families already tried this turn, it returns the provider to take
+    over, or None. Auto passes its own chain here, so one turn can go Claude,
+    ChatGPT, Gemini, OpenRouter, local model (at most MAX_HANDOFFS handoffs, never back to
+    a family that already ran out). Without it the Settings backup applies,
+    with one handoff at most.
     """
     fam = family(provider_id)
     if fam is None:
         runner_for(provider_id)(message, project_path, sse)
         return provider_id
 
+    tried = {fam}
+    chained = next_for is not None
+
+    def pick(pid: str) -> str | None:
+        if chained:
+            return next_for(pid, set(tried))
+        return backup_for(pid, default_provider)
+
+    no_target = ("no other model can take this turn right now" if chained
+                 else "no backup model is set for it (Settings, Model)")
+
+    def label(f: str | None, pid: str = "") -> str:
+        return FAMILY_LABEL.get(f or "", pid or "another model")
+
     def can_take(target: str) -> str | None:
         tfam = family(target)
         if not provider_available(target):
-            return f"{FAMILY_LABEL.get(tfam, target)} is not installed"
-        if limited_until(tfam):
-            return f"{FAMILY_LABEL[tfam]} is also at its limit"
-        return _meter_blocks(tfam)
-
-    def pick(pid: str) -> str | None:
-        return backup_for(pid, default_provider)
+            return f"{label(tfam, target)} is not installed"
+        if tfam and limited_until(tfam):
+            return f"{label(tfam, target)} is also at its limit"
+        return _meter_blocks(tfam) if tfam else None
 
     def note(text: str) -> None:
         if announce:
@@ -865,7 +917,7 @@ def run_turn(provider_id: str, message: str, project_path: str, sse, *,
         else:
             sse("thinking", text.strip().strip("*"))
 
-    # 1. Known limit: route straight to the partner until the reset.
+    # 1. Known limit: route straight to the takeover model until the reset.
     pid = provider_id
     until = limited_until(fam) if enabled() else None
     if until:
@@ -874,95 +926,99 @@ def run_turn(provider_id: str, message: str, project_path: str, sse, *,
         if target and not reason:
             entry = _state["limited"].get(fam) or {}
             when = _fmt_time(until) if entry.get("reset_known") else ""
-            note(f"*{FAMILY_LABEL[fam]} is at its {entry.get('kind', 'usage')} limit"
-                 f"{' until ' + when if when else ''}, so {FAMILY_LABEL[family(target)]} "
+            note(f"*{label(fam)} is at its {entry.get('kind', 'usage')} limit"
+                 f"{' until ' + when if when else ''}, so {label(family(target), target)} "
                  f"is answering.*\n\n")
             pid = target
+            tried.add(family(target) or target)
             _record_failover(provider_id, target, "routed (limit active)")
 
-    # 2. Run, watching for a limit that hits mid-turn.
-    ctx = TurnCtx(pid, allow_handoff=(pid == provider_id), can_take=can_take, backup=pick(pid))
-    held: list[tuple[str, object]] = []
-
-    def proxy(event_type, text):
-        if event_type == "token" and isinstance(text, str):
-            ctx.tokens.append(text)
-        elif event_type == "tool":
-            line = _tool_line(text)
-            if line:
-                ctx.tools.append(line)
-        elif event_type == "thinking":
-            line = _step_line(text)
-            if line and (not ctx.tools or ctx.tools[-1] != line):
-                ctx.tools.append(line)
-        # Hold the closing events once a limit is seen so a handoff or an
-        # explanation can still be appended to the same reply.
-        if ctx.limit is not None and event_type in ("meta", "done"):
-            held.append((event_type, text))
-            return
-        sse(event_type, text)
-
+    # 2. Run, handing the turn on each time a limit hits mid-turn.
     prev_ctx = getattr(_tl, "ctx", None)
-    _tl.ctx = ctx
-    prev_pid = set_provider(pid)
-    try:
-        runner_for(pid)(message, project_path, proxy)
-    finally:
-        set_provider(prev_pid)
-        _tl.ctx = prev_ctx
-    if family(pid) == "codex":
-        refresh_async("codex")
+    run_msg = message
+    hops = 0
+    done_steps: list[str] = []      # every step taken so far this turn
+    said: list[str] = []            # what each model that ran out had written
+    joins: list[str] = []           # history segments: partial + "[X ran out; Y continued]"
+    while True:
+        allow = hops < MAX_HANDOFFS if chained else (hops == 0 and pid == provider_id)
+        ctx = TurnCtx(pid, allow_handoff=allow, can_take=can_take, pick=pick, no_target=no_target)
+        held: list[tuple[str, object]] = []
 
-    if ctx.limit is None:
-        return pid
+        def proxy(event_type, text, ctx=ctx, held=held):
+            if event_type == "token" and isinstance(text, str):
+                ctx.tokens.append(text)
+            elif event_type == "tool":
+                line = _tool_line(text)
+                if line:
+                    ctx.tools.append(line)
+            elif event_type == "thinking":
+                line = _step_line(text)
+                if line and (not ctx.tools or ctx.tools[-1] != line):
+                    ctx.tools.append(line)
+            # Hold the closing events once a limit is seen so a handoff or an
+            # explanation can still be appended to the same reply.
+            if ctx.limit is not None and event_type in ("meta", "done"):
+                held.append((event_type, text))
+                return
+            sse(event_type, text)
 
-    from_label = FAMILY_LABEL[ctx.family]
-    when = _fmt_time(ctx.limit.get("resets_at"))
-    if not ctx.handoff_to:
-        sse("token", f"\n\n*{from_label} hit its {ctx.limit.get('label', 'usage limit')}"
-                     f"{' (resets ' + when + ')' if when else ''}. Failover skipped: "
-                     f"{ctx.skip_reason}.*")
-        for ev, txt in held:
-            sse(ev, txt)
-        return pid
+        _tl.ctx = ctx
+        prev_pid = set_provider(pid)
+        try:
+            runner_for(pid)(run_msg, project_path, proxy)
+        finally:
+            set_provider(prev_pid)
+            _tl.ctx = prev_ctx
+        if family(pid) == "codex":
+            refresh_async("codex")
 
-    # 3. Mid-turn handoff.
-    target = ctx.handoff_to
-    tlabel = FAMILY_LABEL[family(target)]
-    partial = "".join(ctx.tokens).strip()
-    note(f"{chr(10) * 2 if partial else ''}*{from_label} hit its {ctx.limit.get('label', 'usage limit')}"
-         f"{' (resets ' + when + ')' if when else ''}. {tlabel} is picking up from here.*\n\n")
-    _record_failover(pid, target, f"mid-turn {ctx.limit.get('label', 'limit')}")
-    handoff_msg = _handoff_message(ctx, message, from_label)
+        if ctx.limit is None:
+            break
 
-    sub = TurnCtx(target, allow_handoff=False, can_take=can_take)
-    _tl.ctx = sub
-    prev_pid = set_provider(target)
-    try:
-        runner_for(target)(handoff_msg, project_path, sse)
-    finally:
-        set_provider(prev_pid)
-        _tl.ctx = prev_ctx
-    if family(target) == "codex":
-        refresh_async("codex")
+        from_label = label(ctx.family, pid)
+        lim_label = ctx.limit.get("label", "usage limit")
+        when = _fmt_time(ctx.limit.get("resets_at"))
+        if not ctx.handoff_to:
+            sse("token", f"\n\n*{from_label} hit its {lim_label}"
+                         f"{' (resets ' + when + ')' if when else ''}. Failover skipped: "
+                         f"{ctx.skip_reason}.*")
+            for ev, txt in held:
+                sse(ev, txt)
+            break
 
-    # Keep the saved history readable: the user's own words, and the
-    # partial answer joined to the continuation.
-    if history is not None:
+        # Mid-turn handoff.
+        target = ctx.handoff_to
+        tlabel = label(family(target), target)
+        partial = "".join(ctx.tokens).strip()
+        note(f"{chr(10) * 2 if partial else ''}*{from_label} hit its {lim_label}"
+             f"{' (resets ' + when + ')' if when else ''}. {tlabel} is picking up from here.*\n\n")
+        _record_failover(pid, target, f"mid-turn {ctx.limit.get('label', 'limit')}")
+        done_steps.extend(ctx.tools)
+        if partial:
+            said.append(partial)
+            joins.append(f"{partial}\n\n[{from_label} reached its limit here; {tlabel} continued.]")
+        run_msg = _handoff_message(lim_label, done_steps, "\n\n".join(said), message, from_label)
+        tried.add(family(target) or target)
+        pid = target
+        hops += 1
+
+    # Keep the saved history readable: the user's own words, and the partial
+    # answers joined to the continuation.
+    if hops and history is not None:
         try:
             if (len(history) >= 2 and isinstance(history[-2], dict)
                     and history[-2].get("role") == "user"
-                    and history[-2].get("content") == handoff_msg):
+                    and history[-2].get("content") == run_msg):
                 history[-2] = {"role": "user", "content": message}
-                if partial and isinstance(history[-1], dict):
+                if joins and isinstance(history[-1], dict):
                     history[-1] = {"role": "assistant", "content":
-                                   f"{partial}\n\n[{from_label} reached its limit here; "
-                                   f"{tlabel} continued.]\n\n{history[-1].get('content', '')}"}
+                                   "\n\n".join(joins) + "\n\n" + str(history[-1].get("content", ""))}
                 if save_history:
                     save_history()
         except Exception as e:
             log.warning(f"[FAILOVER] history tidy failed: {e}")
-    return target
+    return pid
 
 
 def _record_failover(src: str, dst: str, why: str) -> None:

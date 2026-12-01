@@ -454,23 +454,46 @@ class TestCodexCliAuthenticated(AuthProbeTestBase):
 
 
 class TestGeminiCliAuthenticated(AuthProbeTestBase):
-    def test_missing_file_is_not_authenticated(self):
+    """The Gemini brain runs on the Antigravity CLI, which keeps its session in
+    the OS keyring. DATA trusts only the last PROVEN state it recorded
+    (_AGY_SESSION_FILE); the old Gemini CLI creds file no longer counts.
+    Fuller coverage lives in test_agy_cli.py."""
+
+    def setUp(self):
+        super().setUp()
+        self._state = self.home / "agy_session.json"
+        self._extra = [mock.patch.object(bs, "_AGY_SESSION_FILE", self._state),
+                       mock.patch.object(bs, "_agy_probe_async")]
+        for p in self._extra:
+            p.start()
+
+    def tearDown(self):
+        for p in self._extra:
+            p.stop()
+        super().tearDown()
+
+    def test_no_record_is_not_authenticated(self):
         self.assertFalse(bs._gemini_cli_authenticated())
 
-    def test_access_token_is_authenticated(self):
+    def test_old_gemini_cli_creds_do_not_count(self):
         self._write(".gemini/oauth_creds.json", {"access_token": "a"})
-        self.assertTrue(bs._gemini_cli_authenticated())
-
-    def test_refresh_token_only_is_authenticated(self):
-        self._write(".gemini/oauth_creds.json", {"refresh_token": "r"})
-        self.assertTrue(bs._gemini_cli_authenticated())
-
-    def test_empty_creds_is_not_authenticated(self):
-        self._write(".gemini/oauth_creds.json", {})
         self.assertFalse(bs._gemini_cli_authenticated())
 
-    def test_malformed_json_is_not_authenticated(self):
-        self._write(".gemini/oauth_creds.json", "{{{")
+    def test_recorded_sign_in_is_authenticated(self):
+        self._write("agy_session.json", {"signed_in": True, "checked": 1, "source": "models"})
+        self.assertTrue(bs._gemini_cli_authenticated())
+
+    def test_recorded_sign_out_is_not_authenticated(self):
+        self._write("agy_session.json", {"signed_in": False, "checked": 1, "source": "turn"})
+        self.assertFalse(bs._gemini_cli_authenticated())
+
+    def test_malformed_record_is_not_authenticated(self):
+        self._write("agy_session.json", "{{{")
+        self.assertFalse(bs._gemini_cli_authenticated())
+
+    def test_api_key_mode_is_not_authenticated(self):
+        self._write("agy_session.json", {"signed_in": True, "checked": 1, "source": "models"})
+        self._write(".gemini/antigravity-cli/settings.json", {"modelProvider": "gemini"})
         self.assertFalse(bs._gemini_cli_authenticated())
 
 

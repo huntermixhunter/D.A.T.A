@@ -52,7 +52,8 @@
     'follow.context': 'carrying on', 'follow.offer': 'carrying on the work', 'follow.pick': 'your choice',
     sticky: 'same conversation', 'user.request': 'you asked', redo: 'trying stronger',
     escalated: 'retried', 'limit.cross': 'a service was busy', 'limit.up': 'next level up',
-    'limit.down': 'usage limits', fallback_default: 'your home model',
+    'limit.down': 'usage limits', 'limit.free': 'free backup', 'limit.local': 'local backup',
+    'backup.free': 'free model', 'backup.local': 'local model', fallback_default: 'your home model',
     'lock.security': 'about security', 'lock.money': 'about money',
     'lock.release': 'publishing or servers', 'lock.action': 'changes something',
     'lock.code_change': 'changing code', 'lock.crisis': 'taking care', 'lock.tools': 'needs tools',
@@ -99,6 +100,7 @@
 
   function modelStatus(c) {
     if (!c.eligible) return c.why_not || 'not available';
+    if (c.reserve) return 'ready, free backup for when your subscriptions run out';
     if (c.local) return 'ready, runs on this computer';
     if (typeof c.headroom_pct === 'number') return `ready, ${c.headroom_pct}% of the usage window left`;
     return 'ready';
@@ -189,8 +191,8 @@
         <table class="auto-set-table"><tbody>${floorRows(s)}</tbody></table>
 
         <h4 class="auto-set-h4">Models Auto may use</h4>
-        <p class="settings-sub">Auto only uses your subscriptions and models on this computer, never anything
-          billed per use. Untick a model to keep Auto away from it.</p>
+        <p class="settings-sub">Auto only uses your subscriptions, free tiers, and models on this computer,
+          never anything billed per use. Untick a model to keep Auto away from it.</p>
         <table class="auto-set-table auto-set-models">
           <thead><tr><th>Use</th><th>Model</th><th>Treat as</th><th>Status</th></tr></thead>
           <tbody>${modelRows(s, cands)}</tbody></table>
@@ -208,6 +210,8 @@
           'If a lighter model is unsure, cannot do what was asked, or fails, the next level up answers automatically. The first try stays visible, dimmed.')}
         ${toggle('auto_effort', s.auto_effort !== false, 'Pick the effort level for each request',
           'Only when Effort is set to Auto: quick requests think briefly, hard or risky ones think longer. An effort level you choose yourself always wins.')}
+        ${toggle('free_fallback', s.free_fallback !== false, 'Use free backups when your subscriptions run out',
+          'When every subscription model is at its usage limit, a free model answers instead of stopping: the free Gemini tier first, then free OpenRouter models, then the model on this computer. Free backups never spend paid credits. OpenRouter and the model on this computer only read and answer; they never change anything.')}
         ${toggle('allow_step_down_on_limit', s.allow_step_down_on_limit,
           'Allow a weaker model when usage limits are hit')}
         ${toggle('show_model_names', s.show_model_names, 'Show model names on badges')}

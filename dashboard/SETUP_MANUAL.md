@@ -244,8 +244,8 @@ Each chat pane has two independent controls:
 - **EFFORT** sets how deeply the model reasons: Auto, Low, Medium, High, Xhigh,
   Max, and Ultra where supported. Higher levels take more time and allowance.
   Ultra uses parallel agents. Astra and Sol offer Ultra; Luna ends at Max.
-  The choices follow the selected model. Haiku, Gemini, and local Ollama models
-  do not expose this control.
+  The choices follow the selected model. Gemini 4 Hydrogen offers Low through
+  Extra high. Haiku and local Ollama models do not expose this control.
 - **STYLE** has sliders for response length and technical detail. A short,
   plain-language answer can still use high reasoning effort.
 
@@ -256,8 +256,10 @@ pane sets the saved dashboard default.
 
 Claude's unpinned choices use the latest CLI aliases. Codex uses Astra, Sol,
 and Luna; on bridge startup Sol advances to GPT-6.1 Sol only when the local
-Codex catalog lists it for the signed-in account. Gemini uses Gemini 3 Auto,
-including 3.1 Pro when available. Intentional pinned choices remain selectable.
+Codex catalog lists it for the signed-in account. Gemini runs Gemini 4 Hydrogen,
+the free-tier model, through Google's Antigravity CLI, and moves to a newer
+Hydrogen generation when the account lists one. Intentional pinned choices
+remain selectable.
 
 The page reads top to bottom in four sections.
 
@@ -313,7 +315,7 @@ overage settings still apply. Four are built in:
 |---|---|---|
 | **Claude Code** (Anthropic) | Opus · Sonnet · Haiku · Fable | installed by the setup script → sign in with `claude`, then `/login` |
 | **Codex** (OpenAI) | GPT-6 Astra, Sol, Luna | `npm i -g @openai/codex`, then `codex login` (uses your ChatGPT plan) |
-| **Gemini CLI** (Google) | Gemini 3 Auto (3.1 Pro when available) | `npm i -g @google/gemini-cli`, then sign in (free tier available) |
+| **Gemini** (Google, via Antigravity CLI) | Gemini 4 Hydrogen (free tier) | type `install gemini` in a chat window (or Google's official installer), then `gemini login` with a personal Google account |
 | **Grok Build** (xAI) | Newest Grok your plan offers | official installer, or type `install grok` in a chat window, then `grok login` (needs SuperGrok or X Premium+) |
 
 Each card shows a status dot:

@@ -5,7 +5,7 @@ commands straight from a DATA chat pane.
 Why this exists
 ---------------
 A buyer who has just installed DATA often still needs to sign their AI CLI in
-(Claude Code, Codex, Gemini). Before this module, the only route was "open
+(Claude Code, Codex, Antigravity for Gemini, Grok Build). Before this module, the only route was "open
 PowerShell and type `claude`, then /login", which is exactly the step new buyers
 get stuck on. Typing `/login` into DATA's chat did nothing, because the chat
 forwards text to the (logged-out) model.
@@ -29,7 +29,7 @@ Two run modes
             into a console card in the chat; the buyer's next chat message is
             written to the command's stdin (that covers "Paste code here if
             prompted >" from `claude auth login`).
-  terminal  Full-screen TUI programs (plain `gemini`, plain `claude`) cannot
+  terminal  Full-screen TUI programs (plain `agy`, plain `claude`) cannot
             render inside a chat bubble. For those we open a real console
             window on the buyer's machine running that one allowlisted command.
 
@@ -53,6 +53,8 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
+import agy_cli
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Families and the npm package each one installs from.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -62,8 +64,11 @@ FAMILIES = {
                "npm": "@anthropic-ai/claude-code"},
     "codex":  {"name": "Codex",       "provider": "codex",
                "npm": "@openai/codex"},
-    "gemini": {"name": "Gemini CLI",  "provider": "gemini",
-               "npm": "@google/gemini-cli"},
+    # DATA's Gemini brain runs on Google's Antigravity CLI (`agy`). Google moved
+    # free and personal sign-ins off Gemini CLI on 2026-06-18. Not on npm: it
+    # installs from Google's official per-OS script.
+    "gemini": {"name": "Antigravity CLI", "provider": "gemini",
+               "npm": None},
     # Grok Build is not on npm. It installs from xAI's official per-OS script.
     "grok":   {"name": "Grok Build",  "provider": "grok",
                "npm": None},
@@ -93,6 +98,13 @@ def grok_install_shell_cmd() -> str:
         return f'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "{GROK_INSTALL_PS}"'
     return GROK_INSTALL_SH
 
+
+# Families whose `install <family>` runs an official script instead of npm.
+_SCRIPT_INSTALLERS = {
+    "grok":   (grok_install_argv, "official xAI installer"),
+    "gemini": (agy_cli.install_argv, "official Google installer"),
+}
+
 # Seconds before a piped command is force-stopped. Sign-in waits on a human in a
 # browser, so it gets generous time; status/version should be instant.
 _TIMEOUTS = {"login": 900, "install": 900, "default": 120}
@@ -111,7 +123,7 @@ def family_for_provider(provider_id: str) -> str:
         return "claude"
     if pid.startswith("codex"):
         return "codex"
-    if pid.startswith("gemini"):
+    if pid.startswith("gemini") or pid.startswith("agy") or pid.startswith("antigravity"):
         return "gemini"
     if pid.startswith("grok"):
         return "grok"
@@ -142,11 +154,13 @@ def help_text() -> str:
         "  claude status       Show whether Claude Code is signed in\n"
         "  codex login         Sign in to Codex with your ChatGPT account\n"
         "  codex logout | codex status\n"
-        "  gemini login        Opens a terminal window to sign in to Gemini\n"
+        "  gemini login        Opens a terminal window to sign in to Antigravity (Gemini)\n"
+        "  gemini status       Checks whether Antigravity is signed in\n"
         "  grok login          Sign in to Grok Build with your SuperGrok / X account\n"
         "  grok logout | grok login --device-auth\n"
         "  install claude | install codex | install gemini | install grok\n"
         "  claude --version | codex --version | gemini --version | grok --version\n"
+        "  (agy and antigravity work in place of gemini)\n"
         "  /login              Sign in to the CLI this window is using\n"
         "This box only runs sign-in and setup commands. It is not a general terminal."
     )
@@ -167,8 +181,9 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
       [!]codex | codex login [--device-auth] | codex logout | codex status | codex login status
       [!]codex --version | codex terminal
       [!]gemini | gemini login | gemini /login | gemini /auth | gemini terminal   → terminal
-      [!]gemini --version
-      [!]install claude|codex|gemini
+      [!]gemini status | gemini --version | gemini update
+         (`agy` and `antigravity` are accepted in place of `gemini`)
+      [!]install claude|codex|gemini|grok|agy
       [!]npm i|install -g <one of the three packages>[@latest]
       /login | /logout | /status               (family from the pane's provider)
       !help | !?
@@ -187,6 +202,12 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
     if not toks:
         return None
     toks = [t.lower() for t in toks]
+    # The Gemini brain's CLI is Antigravity; accept its own names too, where a
+    # family name goes: the first word, or the target of `install`.
+    aliases = {"agy": "gemini", "antigravity": "gemini"}
+    toks[0] = aliases.get(toks[0], toks[0])
+    if toks[0] == "install" and len(toks) == 2:
+        toks[1] = aliases.get(toks[1], toks[1])
     head, rest = toks[0], toks[1:]
 
     if head in ("help", "?", "commands") and not rest:
@@ -201,9 +222,10 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
     if head == "install" and len(rest) == 1 and rest[0] in FAMILIES:
         fam = rest[0]
         pkg = FAMILIES[fam]["npm"]
-        if not pkg:   # Grok Build: official installer script, not npm
+        if not pkg:   # Grok Build / Antigravity: official installer script, not npm
+            how = _SCRIPT_INSTALLERS.get(fam, (None, "official installer"))[1]
             return _spec("script", fam, [], action="install",
-                         label=f"install {fam} (official xAI installer)")
+                         label=f"install {fam} ({how})")
         return _spec("npm", fam, ["install", "-g", pkg], action="install",
                      label=f"npm install -g {pkg}")
 
@@ -261,12 +283,23 @@ def parse_command(text: str, pane_provider: str = "") -> Optional[dict]:
         return None
 
     if fam == "gemini":
-        # Gemini's sign-in is an interactive menu inside its TUI; it has no
-        # headless login subcommand, so every sign-in route opens a terminal.
-        if joined in ("", "login", "/login", "auth", "/auth", "terminal", "open", "interactive"):
-            return _spec("cli", fam, [], mode="terminal", action="login", label="gemini")
+        # Antigravity signs in from its own TUI: plain `agy` opens the browser
+        # to Google sign-in. It has no headless login subcommand, so every
+        # sign-in route opens a terminal (sign-out is `/logout` inside it).
+        # `agy models` needs a session, which makes it the status check, and
+        # listing models is free. The terminal gets the same per-run
+        # "never use AI credits" override as chat turns, in case the Captain
+        # chats in that window after signing in.
+        if joined in ("", "login", "/login", "auth", "/auth", "terminal", "open", "interactive",
+                      "logout", "/logout"):
+            return _spec("cli", fam, ["--settings", agy_cli.RUN_SETTINGS], mode="terminal",
+                         action="login", label="agy")
+        if joined in ("status", "/status", "whoami", "models"):
+            return _spec("cli", fam, ["models"], action="status", label="agy models")
         if joined in ("--version", "-v", "version"):
-            return _spec("cli", fam, ["--version"], action="version", label="gemini --version")
+            return _spec("cli", fam, ["--version"], action="version", label="agy --version")
+        if joined in ("update", "upgrade"):
+            return _spec("cli", fam, ["update"], action="update", label="agy update")
         return None
 
     if fam == "grok":
@@ -327,12 +360,12 @@ def build_argv(spec: dict, resolve_exe: Callable[[str], str]) -> tuple[list, str
                         "restart DATA, then try again.")
         return [npm, *spec["args"]], ""
     if spec["kind"] == "script":
-        if fam != "grok":
+        if fam not in _SCRIPT_INSTALLERS:
             return [], "Nothing to run."
         if os.name != "nt" and not shutil.which("curl"):
-            return [], ("curl isn't installed on this computer, so Grok Build can't be "
+            return [], (f"curl isn't installed on this computer, so {info.get('name', fam)} can't be "
                         "installed from here. Install curl, then try again.")
-        return grok_install_argv(), ""
+        return _SCRIPT_INSTALLERS[fam][0](), ""
     if spec["kind"] == "cli":
         exe = resolve_exe(info.get("provider", ""))
         if not exe:
@@ -342,13 +375,17 @@ def build_argv(spec: dict, resolve_exe: Callable[[str], str]) -> tuple[list, str
     return [], "Nothing to run."
 
 
+# API keys and Google billing variables kept away from every console child.
+STRIPPED_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
+                *agy_cli.BILLING_ENV)
+
+
 def child_env() -> dict:
     """Environment for console children. API keys are stripped so status/login
     reflect the buyer's SUBSCRIPTION sign-in, matching how the chat runs the
     CLIs. Colour is turned off so output is plain text."""
     env = {k: v for k, v in os.environ.items()
-           if k not in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-                        "XAI_API_KEY", "GROK_API_KEY")}
+           if k.upper() not in STRIPPED_ENV and not agy_cli.is_billing_var(k)}
     env["NO_COLOR"] = "1"
     env["FORCE_COLOR"] = "0"
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --no-deprecation").strip()
@@ -550,13 +587,41 @@ class SessionRegistry:
 # Real terminal window (for TUI programs)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def windows_terminal_cmdline(argv: list) -> str:
+    """`cmd.exe /s /k "<argv>"` as one command line. /s makes cmd strip only
+    the outer pair of quotes, so a quoted exe path (a user name with a space)
+    and quoted arguments (agy's --settings JSON) both survive. Plain `/k` with
+    more than two quotes strips the first and last quote on the line and
+    breaks the command."""
+    return f'cmd.exe /s /k "{subprocess.list2cmdline(list(argv))}"'
+
+
+# The terminal's login shell may export variables DATA never saw (a line in
+# ~/.zshrc, say), so the Google billing families (agy_cli.BILLING_ENV_PREFIXES)
+# are also cleared by prefix inside the command, after the profile has run.
+_POSIX_UNSET_FAMILIES = (
+    'for v in $(env | sed -n -E "s/^(('
+    + "|".join(agy_cli.BILLING_ENV_PREFIXES)
+    + ')[A-Za-z0-9_]*)=.*/\\1/p"); do unset "$v"; done; exec "$@"')
+
+
+def posix_terminal_argv(argv: list) -> list:
+    """argv run through `env -u KEY ...` for every key in STRIPPED_ENV, then a
+    small sh step that unsets the Google billing families by prefix."""
+    unset = []
+    for key in STRIPPED_ENV:
+        unset += ["-u", key]
+    return ["env", *unset, "sh", "-c", _POSIX_UNSET_FAMILIES, "sh", *argv]
+
+
 def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
     """Open a visible console window on THIS machine running argv. Returns
     (ok, message). argv must come from build_argv (allowlisted)."""
     name = FAMILIES.get(family, {}).get("name", "the CLI")
     if family == "gemini":
-        after = ("In the window that opened, choose **Login with Google**, finish in your browser, "
-                 "then type `/quit` and close the window.")
+        after = ("Your browser opens to Google sign-in. Use a personal Google account (work or "
+                 "school accounts are not supported), finish in the browser, then close the "
+                 "terminal window. DATA notices the sign-in on its own within a few seconds.")
     elif family == "claude":
         after = ("In the window that opened, type `/login`, finish in your browser, "
                  "then type `/exit` and close the window.")
@@ -564,12 +629,15 @@ def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
         after = f"Finish signing in to {name} in the window that opened, then close it."
     try:
         if os.name == "nt":
-            subprocess.Popen(["cmd.exe", "/k", *argv], cwd=str(Path.home()),
+            subprocess.Popen(windows_terminal_cmdline(argv), cwd=str(Path.home()),
                              env=child_env(),
                              creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
             return True, after
+        # A terminal app starts its own shell with the login environment, not
+        # ours, so the keys child_env() drops are unset on the command itself.
+        posix_argv = posix_terminal_argv(argv)
         if sys.platform == "darwin":
-            cmd = " ".join(shlex.quote(a) for a in argv)
+            cmd = " ".join(shlex.quote(a) for a in posix_argv)
             script = cmd.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(["osascript",
                               "-e", f'tell application "Terminal" to do script "{script}"',
@@ -578,7 +646,8 @@ def open_terminal(argv: list, family: str = "") -> tuple[bool, str]:
         for term, pre in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]),
                           ("konsole", ["-e"]), ("xfce4-terminal", ["-x"]), ("xterm", ["-e"])):
             if shutil.which(term):
-                subprocess.Popen([term, *pre, *argv], cwd=str(Path.home()))
+                subprocess.Popen([term, *pre, *posix_argv], cwd=str(Path.home()),
+                                 env=child_env())
                 return True, after
         return False, ("No terminal app was found on this computer. Open a terminal yourself and run: "
                        + " ".join(shlex.quote(a) for a in argv))
@@ -597,7 +666,10 @@ _AUTH_FAIL = {
     "codex": re.compile(
         r"\b401\b|unauthori[sz]ed|not (?:logged|signed) in|codex login|"
         r"token could not be refreshed|refresh[_ ]token|(?:log|sign) ?in again", re.I),
+    # Antigravity: "Authentication required. Please visit the URL to log in",
+    # "Please sign in to view available models". Gemini CLI phrasings kept.
     "gemini": re.compile(
+        r"authentication required|please sign in|please visit the url to log in|"
         r"auth(?:entication)? method|GEMINI_API_KEY|login required|not (?:logged|signed) in|"
         r"reauthenticat|oauth|credentials? (?:not found|expired|missing)", re.I),
     # Grok Build: "Run `grok login` first, or set XAI_API_KEY",
@@ -619,8 +691,9 @@ def login_notice(family: str) -> dict:
     info = FAMILIES.get(family, {"name": family or "This CLI"})
     name = info["name"]
     if family == "gemini":
-        how = ("Type `gemini login` here (or click **Sign in** below). A terminal window opens; "
-               "choose **Login with Google**, finish in your browser, then type `/quit`.")
+        how = ("Type `gemini login` here (or click **Sign in** below). A terminal window opens and "
+               "your browser goes to Google sign-in. Use a personal Google account; the free "
+               "tier runs Gemini 4 Hydrogen at no cost.")
     elif family == "codex":
         how = ("Type `codex login` here (or click **Sign in** below). Your browser opens to the "
                "ChatGPT sign-in page; once it says you're signed in, come back here.")
