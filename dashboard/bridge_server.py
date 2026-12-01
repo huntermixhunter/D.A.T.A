@@ -10867,17 +10867,95 @@ _OR_REDACT_RES = tuple(re.compile(p, f) for p, f in (
     (r"\b0x[0-9a-fA-F]{64}\b", 0),
     (r"\b[1-9A-HJ-NP-Za-km-z]{80,90}\b", 0),
     (r"\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*\]", 0),
+    (r"\bwhsec_[A-Za-z0-9+/=]{16,}", 0),                    # Stripe webhook secret
+    (r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}", 0),                 # Telegram bot token
+    (r"\b[0-9a-f]{32}\.[A-Za-z0-9_\-]{16,}", 0),            # Ollama-style key
+    (r"\b(?:EAA[A-Za-z0-9]{30,}|IG[A-Za-z0-9]{2}[A-Za-z0-9_\-]{40,})", 0),  # Meta / Instagram
 ))
+# Applied to text from this machine (files, memory, history, prompts) but not
+# to public web pages, where long ids in links are normal and not ours.
+_OR_LOCAL_REDACT_RES = tuple(re.compile(p, f) for p, f in (
+    (r"\b[0-9a-fA-F]{64}\b", 0),                            # raw 32-byte hex key
+))
+# Long token candidates. One is hidden only when a single stretch between
+# '-' or '_' is 24+ characters and mixes upper case, lower case and digits:
+# that is how OAuth and access tokens of any brand look, while long file
+# names and slugs ('Reel-Script-2026-11-30-Final') break into short words.
+_OR_LONG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-])")
+# Public ids that look like tokens but grant nothing: Vercel deployment,
+# project and team ids, YouTube playlist ids.
+_OR_PUBLIC_ID_RE = re.compile(r"^(?:dpl|prj|team)_[A-Za-z0-9]+$|^PL[A-Za-z0-9_\-]{32}$")
+
+
+def _or_hide_token(m) -> str:
+    if _OR_PUBLIC_ID_RE.match(m.group(0)):
+        return m.group(0)
+    seg = max(re.split(r"[-_]", m.group(0)), key=len)
+    if (len(seg) >= 24 and re.search(r"[A-Z]", seg) and re.search(r"[a-z]", seg)
+            and re.search(r"[0-9]", seg)):
+        return "[REDACTED]"
+    return m.group(0)
 _OR_ASSIGN_RE = re.compile(
     r"([\"']?[\w.\-]{0,40}(?:api[_\-]?key|secret|token|passw(?:or)?d|pwd|private[_\-]?key"
     r"|access[_\-]?key|[_\-]key)[\w.\-]{0,20}[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{8,})", re.I)
+# A password inside a link: scheme://user:PASSWORD@host
+_OR_URL_PASS_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(?=@)")
+# An app password written in spaced groups (Gmail: four groups of four).
+_OR_APP_PASS_RE = re.compile(
+    r"(\b(?:app[ _\-]?)?(?:passw(?:or)?d|pwd|passcode)\b[^\n]{0,24}?)"
+    r"\b[A-Za-z]{4}[ \-][A-Za-z]{4}[ \-][A-Za-z]{4}[ \-][A-Za-z]{4}\b", re.I)
+# Wallet recovery phrases: 12 or more BIP39 words in a row, with only spaces,
+# numbering or light punctuation between them. The list ships beside this file.
+_OR_SEED_MIN_WORDS = 12
+_OR_SEED_GAP_RE = re.compile(r"[\s,.;:|()\-\"'\d]{1,12}")
+_OR_BIP39: set = set()
 
 
-def _or_redact(text) -> str:
-    """Hide credential-shaped strings. Names stay, values become [REDACTED]."""
+def _or_bip39() -> set:
+    if not _OR_BIP39:
+        try:
+            words = (Path(__file__).parent / "bip39_english.txt").read_text(encoding="utf-8").split()
+            _OR_BIP39.update(w.strip().lower() for w in words if w.strip())
+        except Exception as e:
+            log.warning(f"[OPENROUTER] BIP39 word list missing, seed phrases rely on the other rules: {e}")
+    return _OR_BIP39
+
+
+def _or_redact_seed(text: str) -> str:
+    """Replace any run of 12+ BIP39 words (a wallet recovery phrase)."""
+    words = _or_bip39()
+    if not words:
+        return text
+    spans, run = [], []
+    for m in re.finditer(r"[A-Za-z]+", text):
+        w = m.group(0).lower()
+        if w in words and (not run or _OR_SEED_GAP_RE.fullmatch(text[run[-1].end():m.start()])):
+            run.append(m)
+            continue
+        if len(run) >= _OR_SEED_MIN_WORDS:
+            spans.append((run[0].start(), run[-1].end()))
+        run = [m] if w in words else []
+    if len(run) >= _OR_SEED_MIN_WORDS:
+        spans.append((run[0].start(), run[-1].end()))
+    for s, e in reversed(spans):
+        text = text[:s] + "[REDACTED]" + text[e:]
+    return text
+
+
+def _or_redact(text, local: bool = True) -> str:
+    """Hide credential-shaped strings. Names stay, values become [REDACTED].
+    local=False is for public web pages: the brand-specific key shapes still
+    apply, but not the broad rules for long tokens and recovery phrases."""
     text = "" if text is None else str(text)
     for rx in _OR_REDACT_RES:
         text = rx.sub("[REDACTED]", text)
+    text = _OR_URL_PASS_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    text = _OR_APP_PASS_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    if local:
+        for rx in _OR_LOCAL_REDACT_RES:
+            text = rx.sub("[REDACTED]", text)
+        text = _OR_LONG_TOKEN_RE.sub(_or_hide_token, text)
+        text = _or_redact_seed(text)
     return _OR_ASSIGN_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
 
 
@@ -10895,31 +10973,62 @@ def _or_resolved(p):
 
 
 def _or_denied_roots() -> list:
-    """Folders never read for this provider, even inside an allowed one."""
+    """Folders never read for this provider, even inside an allowed one. The
+    users folder holds every pane's chat history and each profile's private
+    files; the memory file inside it is allowed by exact path instead."""
     home = Path.home()
-    roots = [HERMES_DIR, home / "AppData", home / ".claude", home / ".codex", home / ".config",
-             home / "Library"]
+    roots = [HERMES_DIR, USERS_DIR, home / "AppData", home / ".claude", home / ".codex",
+             home / ".config", home / "Library"]
     roots += [Path(os.environ[v]) for v in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA")
               if os.environ.get(v)]
     return [r for r in (_or_resolved(x) for x in roots) if r is not None]
 
 
+# Whole personal folders are never a project root for this provider: loose
+# files in them hold real keys and wallet phrases (Worf, 2026-11-30).
+_OR_BROAD_DIRS = ("Documents", "Desktop", "Downloads", "OneDrive", "OneDrive/Documents",
+                  "OneDrive/Desktop", "Pictures", "Videos", "Music")
+# A folder holding any of these is a browser profile (cookies, saved logins,
+# history): Chromium-family and Firefox.
+_OR_BROWSER_MARKERS = ("Local State", "Login Data", "Cookies", "Web Data",
+                       "logins.json", "key4.db", "cookies.sqlite")
+
+
 def _or_allowed_roots(project_path: str = "") -> list:
-    """The Documents folder and the active project. A project at the home
-    folder, a drive root or anything above home never counts: it would open
-    every app-data and settings folder too."""
-    home = _or_resolved(Path.home()) or Path.home()
-    cands = [Path.home() / "Documents", Path.home() / "OneDrive" / "Documents"]
+    """Only the active project. A project at the home folder, a drive root,
+    anything above home, or a whole personal folder such as Documents or
+    Desktop never counts: it would open loose key files too."""
     proj = project_path or _project_path
-    if proj:
-        cands.append(Path(proj))
-    out = []
-    for c in cands:
-        r = _or_resolved(c)
-        if r is None or r == Path(r.anchor) or _or_within(home, r):
-            continue
-        out.append(r)
-    return out
+    if not proj:
+        return []
+    home = _or_resolved(Path.home()) or Path.home()
+    r = _or_resolved(Path(proj))
+    if r is None or r == Path(r.anchor) or _or_within(home, r):
+        return []
+    broad = {os.path.normcase(str(b)) for b in
+             (_or_resolved(Path.home() / d) for d in _OR_BROAD_DIRS) if b is not None}
+    if os.path.normcase(str(r)) in broad:
+        return []
+    return [r]
+
+
+def _or_in_browser_profile(real: Path) -> bool:
+    """True when the path is, or sits anywhere inside, a browser profile
+    folder. Only called on local paths (network paths are refused first).
+    The walk stops below the home folder: every Windows profile root has a
+    legacy 'Cookies' junction, and allowed roots are always inside home."""
+    home = os.path.normcase(str(_or_resolved(Path.home()) or Path.home()))
+    try:
+        if real.name in _OR_BROWSER_MARKERS:
+            return True
+        cur = real if real.is_dir() else real.parent
+        while _or_within(cur, home) and os.path.normcase(str(cur)) != home:
+            if any((cur / m).exists() for m in _OR_BROWSER_MARKERS):
+                return True
+            cur = cur.parent
+        return False
+    except OSError:
+        return True
 
 
 def _or_path_refusal(path: str, project_path: str = "") -> str:
@@ -10948,10 +11057,13 @@ def _or_path_refusal(path: str, project_path: str = "") -> str:
         return "app data and settings folders cannot be read on this backup model"
     root = next((r for r in _or_allowed_roots(project_path) if _or_within(real, r)), None)
     if root is None:
-        return "only your Documents folder and the active project can be read on this backup model"
+        return ("only the active project folder, the memory file and the bridge log can be read "
+                "on this backup model")
     if any(part.startswith(".") and part not in (".", "..")
            for part in Path(os.path.relpath(real, root)).parts):
         return "hidden files and folders cannot be read on this backup model"
+    if _or_in_browser_profile(real):
+        return "browser profiles (cookies, saved logins, history) cannot be read on this backup model"
     return ""
 
 _OPENROUTER_WORKING_RULES = """## Working rules for this backup model
@@ -10970,9 +11082,9 @@ Captain far more than a short honest one.
 4. Once you have the answer, stop calling tools and write it.
 5. Your tools are read-only: web search, page reading, file reading, folder
    listing and memory search. There is no shell, no editing, no mail, no
-   calendar and no desktop control. Only the Documents folder, the active
-   project, the memory file and the bridge log can be read; files that hold
-   keys, tokens or passwords are refused, anything that looks like a key is
+   calendar and no desktop control. Only the active project folder, the
+   memory file and the bridge log can be read; files that hold keys, tokens,
+   passwords or browser logins are refused, anything that looks like a key is
    shown as [REDACTED], and pages on this computer or its network cannot be
    opened. A refusal is final: do not retry it with another path.
 6. If web_search fails, or its results are about something other than the
@@ -11242,8 +11354,8 @@ def _or_run_tool(name: str, args: dict, project_path: str = "") -> str:
             log.info(f"[OPENROUTER] refused url {url[:120]!r}: {why}")
             return f"Blocked: {why}."
         log.info(f"[TOOL] web_extract (guarded) {url[:120]}")
-        return _or_redact(tool_web_extract(url, opener=_or_opener()))
-    return _or_redact(execute_tool(name, args))
+        return _or_redact(tool_web_extract(url, opener=_or_opener()), local=False)
+    return _or_redact(execute_tool(name, args), local=(name != "web_search"))
 
 
 def ask_openrouter_stream(message: str, project_path: str, send_sse) -> None:
@@ -13720,6 +13832,33 @@ def build_skills_full() -> dict:
     return {"categories": categories}
 
 
+def _is_network_path(value) -> bool:
+    r"""True for a network share or device path (\\host\share, //host/share,
+    \\?\UNC\..., \\.\pipe\..., file:). Even checking whether one exists
+    makes Windows sign in to that server and hand over this account's password
+    hash. Long-path forms of a local drive (\\?\C:\...) and WSL are local."""
+    t = str(value or "").strip().strip('"').replace("\\", "/")
+    if t.lower().startswith("file:"):
+        return True
+    if not t.startswith("//"):
+        return False
+    low = t.lower()
+    if re.match(r"^//[?.]/[a-z]:(/|$)", low) or low.startswith(("//wsl$/", "//wsl.localhost/")):
+        return False
+    return True
+
+
+def _query_has_network_path(raw_path: str) -> bool:
+    """True when any query value in a request path is a network path. An
+    <img> in a model's reply can send a GET with no click, so every GET route
+    that takes a path is covered here before it touches the filesystem."""
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw_path).query)
+    except Exception:
+        return False
+    return any(_is_network_path(v) for vals in qs.values() for v in vals)
+
+
 # ── HTTP handler ──────────────────────────────────────────
 class Handler(BaseHTTPRequestHandler):
 
@@ -13949,7 +14088,48 @@ class Handler(BaseHTTPRequestHandler):
                 sess.stop()
                 break
 
+    def _browse_folder(self) -> None:
+        """Open the native folder picker and return the chosen path. POST only:
+        an <img> in a model's reply can fire a GET, and this blocks a thread
+        on a desktop dialog for up to two minutes."""
+        try:
+            # FolderBrowserDialog opens behind the browser unless we give it
+            # an owner window flagged TopMost — otherwise the user sees the
+            # button "do nothing" while a hidden dialog blocks the thread.
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
+                "Add-Type -AssemblyName System.Drawing | Out-Null;"
+                "$owner = New-Object System.Windows.Forms.Form;"
+                "$owner.TopMost = $true;"
+                "$owner.ShowInTaskbar = $false;"
+                "$owner.Opacity = 0;"
+                "$owner.Size = New-Object System.Drawing.Size(1,1);"
+                "$owner.StartPosition = 'CenterScreen';"
+                "$owner.Show(); [System.Windows.Forms.Application]::DoEvents(); $owner.Activate();"
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$d.Description = 'Select Project Folder';"
+                "$d.RootFolder = 'Desktop';"
+                "$d.SelectedPath = [Environment]::GetFolderPath('MyDocuments');"
+                "$d.ShowNewFolderButton = $false;"
+                "$result = $d.ShowDialog($owner);"
+                "$owner.Close();"
+                "if ($result -eq 'OK') { Write-Output $d.SelectedPath }"
+            )
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                capture_output=True, text=True, timeout=120
+            )
+            chosen = result.stdout.strip()
+            self._json({"path": chosen})
+        except subprocess.TimeoutExpired:
+            self._json({"path": ""})
+        except Exception as e:
+            self._json({"error": str(e)}, 500)
+
     def do_GET(self):
+        if _query_has_network_path(self.path):
+            self._json({"error": "network share and device paths are not served"}, 400)
+            return
         import agent_profiles
         if agent_profiles.handle_http(self, globals()):
             return
@@ -14132,39 +14312,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(dict(_agent_status))
 
         elif path == "/browse":
-            try:
-                # FolderBrowserDialog opens behind the browser unless we give it
-                # an owner window flagged TopMost — otherwise the user sees the
-                # button "do nothing" while a hidden dialog blocks the thread.
-                ps = (
-                    "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
-                    "Add-Type -AssemblyName System.Drawing | Out-Null;"
-                    "$owner = New-Object System.Windows.Forms.Form;"
-                    "$owner.TopMost = $true;"
-                    "$owner.ShowInTaskbar = $false;"
-                    "$owner.Opacity = 0;"
-                    "$owner.Size = New-Object System.Drawing.Size(1,1);"
-                    "$owner.StartPosition = 'CenterScreen';"
-                    "$owner.Show(); [System.Windows.Forms.Application]::DoEvents(); $owner.Activate();"
-                    "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                    "$d.Description = 'Select Project Folder';"
-                    "$d.RootFolder = 'Desktop';"
-                    "$d.SelectedPath = [Environment]::GetFolderPath('MyDocuments');"
-                    "$d.ShowNewFolderButton = $false;"
-                    "$result = $d.ShowDialog($owner);"
-                    "$owner.Close();"
-                    "if ($result -eq 'OK') { Write-Output $d.SelectedPath }"
-                )
-                result = subprocess.run(
-                    ["powershell", "-NoProfile", "-STA", "-Command", ps],
-                    capture_output=True, text=True, timeout=120
-                )
-                chosen = result.stdout.strip()
-                self._json({"path": chosen})
-            except subprocess.TimeoutExpired:
-                self._json({"path": ""})
-            except Exception as e:
-                self._json({"error": str(e)}, 500)
+            # POST only (see _browse_folder).
+            self._json({"error": "use POST /browse"}, 405)
 
         elif path == "/project":
             self._json({
@@ -15060,11 +15209,15 @@ class Handler(BaseHTTPRequestHandler):
                 target = (json.loads(body or b"{}") or {}).get("path")
             except Exception:
                 target = None
-            if target and Path(target).exists():
+            if target and not _is_network_path(target) and Path(target).exists():
                 os.startfile(target)
                 self._json({"opened": target})
             else:
                 self._json({"error": "path not found"}, 404)
+            return
+
+        if path == "/browse":
+            self._browse_folder()
             return
 
         # ── /open-external: outside links go to the default browser ──

@@ -9556,7 +9556,7 @@ window.addEventListener('resize', () => {
 });
 
 function addProjectTab() {
-  fetch(`${API_BASE}/browse`)
+  fetch(`${API_BASE}/browse`, { method: 'POST' })
     .then(r => r.json())
     .then(data => {
       if (data.path) {

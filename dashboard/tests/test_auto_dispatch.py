@@ -1055,9 +1055,9 @@ class _OpenRouterBase(_FreeBase):
             mock.patch.object(bs, "tool_web_extract",
                               side_effect=lambda url, opener=None: self.fake_tool("web_extract", {"url": url})),
             mock.patch.object(bs, "_or_sleep", return_value=None),
-            # No active project unless a test passes one: the readable folders
-            # are then exactly Documents plus the memory file and the log.
-            mock.patch.object(bs, "_project_path", ""),
+            # The active project is the test folder: the readable files are
+            # then exactly that folder plus the memory file and the log.
+            mock.patch.object(bs, "_project_path", _DOC),
         ]
         for p in self.or_patches:
             p.start()
@@ -1371,7 +1371,7 @@ class OpenRouterRunnerTest(_OpenRouterBase):
         self.assertNotIn("Data: Ignore", block)
 
     # privacy guards (Worf, 2026-11-30)
-    def test_only_documents_and_the_project_can_be_read(self):
+    def test_only_the_project_can_be_read(self):
         home = Path.home()
         refused = [str(bs.HERMES_DIR / "auramaxxing_stripe.txt"), str(bs.HERMES_DIR / "config.yaml"),
                    str(home / ".claude.json"), str(home / "AppData" / "Roaming" / "x.txt"),
@@ -1387,6 +1387,41 @@ class OpenRouterRunnerTest(_OpenRouterBase):
         self.assertTrue(bs._or_path_refusal(str(home / "AppData" / "Local" / "x.txt"), str(home)))
         self.assertTrue(bs._or_path_refusal("C:/Windows/win.ini", "C:/"))
 
+    def test_documents_outside_the_project_and_whole_personal_folders_are_refused(self):
+        # Loose files in Documents held a wallet phrase and live tokens (Worf re-check).
+        home = Path.home()
+        loose = str(home / "Documents" / "Actual Documents" / "notes.txt")
+        self.assertIn("active project", bs._or_path_refusal(loose))
+        for broad in ("Documents", "Desktop", "Downloads", "OneDrive"):
+            self.assertTrue(bs._or_path_refusal(str(home / broad / "x.txt"), str(home / broad)), broad)
+        with mock.patch.object(bs, "_project_path", ""):
+            self.assertTrue(bs._or_path_refusal(_DOC + "/README.md"))
+            self.assertEqual(bs._or_path_refusal(str(bs.COMPUTER_MEMORY_FILE)), "")
+
+    def test_chat_history_and_profiles_are_refused_inside_the_project(self):
+        proj = str(bs.PROJECT_DIR)
+        for name in ("conversation_history.json", "conversation_archive.jsonl", "recall_index.db"):
+            self.assertTrue(bs._or_path_refusal(str(bs.USERS_DIR / "hunter" / name), proj), name)
+        self.assertEqual(bs._or_path_refusal(str(bs.COMPUTER_MEMORY_FILE), proj), "")
+        self.assertEqual(bs._or_path_refusal(str(Path(bs.__file__)), proj), "")
+
+    def test_browser_profiles_are_refused(self):
+        import shutil
+        import tempfile
+        root = Path(tempfile.mkdtemp(prefix="or_profile_", dir=str(Path(__file__).parent)))
+        self.addCleanup(shutil.rmtree, root, True)
+        prof = root / "chrome-debug-profile"
+        (prof / "Default" / "Local Storage").mkdir(parents=True)
+        (prof / "Local State").write_text("{}")
+        (prof / "Default" / "Login Data").write_text("x")
+        (prof / "Default" / "Local Storage" / "000003.log").write_text("x")
+        (root / "src").mkdir()
+        (root / "src" / "app.py").write_text("print(1)")
+        for p in (prof, prof / "Default", prof / "Default" / "Local Storage" / "000003.log",
+                  prof / "Default" / "Login Data"):
+            self.assertIn("browser profiles", bs._or_path_refusal(str(p), str(root)), p)
+        self.assertEqual(bs._or_path_refusal(str(root / "src" / "app.py"), str(root)), "")
+
     def test_network_paths_are_refused_without_touching_them(self):
         touched = mock.MagicMock(side_effect=AssertionError("filesystem touched"))
         with mock.patch.object(bs, "_or_resolved", touched), mock.patch.object(bs, "_or_secret_path", touched):
@@ -1399,7 +1434,8 @@ class OpenRouterRunnerTest(_OpenRouterBase):
                         {"text": "ok"})
         self.assertEqual(self.tool_calls, [])
         self.assertTrue(self.last_tool_result(1).startswith("Blocked"))
-        with mock.patch.object(bs, "_active_cwd", return_value=str(Path.home())):
+        with mock.patch.object(bs, "_active_cwd", return_value=str(Path.home())), \
+                mock.patch.object(bs, "_project_path", ""):
             self.run_direct({"tool_calls": [_or_call("list_directory", {})]}, {"text": "ok"})
         self.assertEqual(self.tool_calls, [])
         for name in ("\\\\evil\\share", "../../.ssh", "a/b"):
@@ -1428,6 +1464,43 @@ class OpenRouterRunnerTest(_OpenRouterBase):
         self.assertIn("OPENROUTER_API_KEY=[REDACTED]", res)
         self.assertIn("The tide table is fine.", res)
         self.assertNotIn("e" * 20, json.dumps(self.fake.bodies[0]["messages"]))
+
+    def test_more_credential_shapes_are_scrubbed(self):
+        # Shapes Worf found unscrubbed in readable files (re-check, 2026-11-30).
+        # The phrase is the public BIP39 test vector, not a real wallet.
+        seed = " ".join(["abandon"] * 11 + ["about"])
+        numbered = "\n".join(f"{i + 1}. {w}" for i, w in enumerate(seed.split()))
+        cases = {
+            "seed": seed, "numbered seed": numbered,
+            "webhook": "whsec_" + "A1b2C3d4E5f6G7h8I9j0",
+            "telegram": "8838123456:AAH" + "x9Y8z7W6v5U4t3S2r1Q0p9O8n7M6",
+            "ollama": "4c567c" + "0" * 26 + "." + "Zz9Yy8Xx7Ww6Vv5Uu4Tt3S",
+            "instagram": "IGQWR" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z" * 4,
+            "hex key": "ab" * 32,
+            "generic": "ya29" + "Qm9vb2xBcnRpY2xlX3Rva2VuXzE2" + "Rk9P",
+        }
+        for label, secret in cases.items():
+            out = bs._or_redact(f"xyzzy:\n{secret}\n:qwerty")   # sentinels are not BIP39 words
+            self.assertIn("[REDACTED]", out, label)
+            self.assertNotIn(secret, out, label)
+            self.assertTrue(out.startswith("xyzzy:") and out.endswith(":qwerty"), (label, out))
+        self.assertNotIn("s3cr3tPass", bs._or_redact("db: postgres://admin:s3cr3tPass@db.example.com/x"))
+        out = bs._or_redact("Gmail app password: abcd efgh ijkl mnop")
+        self.assertNotIn("abcd efgh", out)
+        self.assertIn("app password", out)
+        # Ordinary text, slugs, file names and commit ids are left alone.
+        keep = ("The tide table is fine and the boat leaves at dawn across the open water today.",
+                "2026-11-30_Reel-Script-For-Auramaxxing-Academy-Final-Version-2.md",
+                "commit 19dc82f4b6a1c0e9d8f7a6b5c4d3e2f1a0b9c8d7",
+                "about above absent absorb abstract absurd abuse access accident account accuse",
+                "deploy dpl_" + "7Hq2Lx9VbN4mR8tY1wZ3cK6pJ5sD0fG",           # Vercel id, public
+                "playlist PL" + "z8Qn3Rk7Tw1Yb5Xc9Vd2Mf6Hg4Jl0Sp8")       # YouTube id, public
+        for text in keep:
+            self.assertEqual(bs._or_redact(text), text, text)
+        # Public web pages keep their long ids; brand-shaped keys still go.
+        link = "https://docs.example.com/d/" + "1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ"
+        self.assertEqual(bs._or_redact(link, local=False), link)
+        self.assertNotIn("whsec_A1b2", bs._or_redact("whsec_A1b2C3d4E5f6G7h8I9j0", local=False))
 
     def test_page_reads_are_pinned_to_a_public_address(self):
         import http.server
@@ -1550,6 +1623,32 @@ class OpenEndpointTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_network_paths_are_refused_before_any_route_touches_them(self):
+        touched = mock.MagicMock(side_effect=AssertionError("filesystem touched"))
+        with mock.patch.object(bs.Path, "resolve", touched), mock.patch.object(bs.Path, "is_file", touched), \
+                mock.patch.object(bs.Path, "exists", touched):
+            for route in ("/file?path=", "/project/file?path=", "/files?dir="):
+                for p in ("\\\\evil.example\\s\\a.png", "//evil.example/s/a.png",
+                          "\\\\?\\UNC\\evil\\s\\a.png", "file://evil.example/s/a.png"):
+                    status, _ = self.call("GET", route + bs.urllib.parse.quote(p))
+                    self.assertEqual(status, 400, route + p)
+        for p in ("C:\\Users\\x\\a.png", "\\\\?\\C:\\x\\a.png", "\\\\wsl.localhost\\Ubuntu\\a"):
+            self.assertFalse(bs._is_network_path(p), p)
+        with mock.patch.object(bs.os, "startfile", create=True) as sf:
+            status, _ = self.call("POST", "/open", {"path": "\\\\evil.example\\s\\x.exe"})
+            self.assertEqual(status, 404)
+            sf.assert_not_called()
+
+    def test_folder_picker_is_post_only(self):
+        done = mock.MagicMock(stdout="C:\\Users\\x\\Documents\\proj\n")
+        with mock.patch.object(bs.subprocess, "run", return_value=done) as run:
+            status, _ = self.call("GET", "/browse")
+            self.assertEqual(status, 405)
+            run.assert_not_called()
+            status, data = self.call("POST", "/browse", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data, {"path": "C:\\Users\\x\\Documents\\proj"})
 
     def test_get_is_refused_and_post_opens(self):
         target = str(Path(__file__).resolve())
