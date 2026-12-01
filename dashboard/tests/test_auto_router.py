@@ -3,12 +3,29 @@
 Run from dashboard/:  python -m unittest tests.test_auto_router -v
 Pure logic only: no CLI, no network, no bridge import.
 """
+import importlib.util
 import re
+import sys
 import time
 import unittest
+from pathlib import Path
 
-import auto_router as ar
-from auto_router import LIGHT, MID, TOP, RouteContext
+
+def _private_router():
+    """A private copy of auto_router. A build may install its own routing
+    overlay into the shared module in place when its bridge is imported;
+    these tests check the shared file as shipped, so they must not see
+    any overlay."""
+    path = Path(__file__).resolve().parent.parent / "auto_router.py"
+    spec = importlib.util.spec_from_file_location("auto_router_shared_tests", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ar = _private_router()
+LIGHT, MID, TOP, RouteContext = ar.LIGHT, ar.MID, ar.TOP, ar.RouteContext
 
 NOW = 1_800_000_000.0
 
@@ -617,9 +634,24 @@ class TestFreeBackups(unittest.TestCase):
         self.assertIn({"pid": "gemini", "why_not": "Gemini is at its usage limit"}, d.skipped)
         self.assertIn("cannot change files", d.reason_text)
 
-    def test_local_model_never_takes_a_change(self):
-        for msg in ("delete my old invoices", "fix the bug in app.js", "deploy the site to vercel"):
+    def test_local_model_takes_everyday_changes_when_last_standing(self):
+        # Bit us 2026-11-30: "stop localhost" stalled when Claude and Gemini ran out.
+        for msg in ("stop localhost", "fix the bug in app.js"):
             d = pick(msg, candidates=all_out() + [LOCAL])
+            self.assertEqual((d.provider_id, d.reason_code), ("ollama", "limit.local"), msg)
+            self.assertTrue(d.backup_acts, msg)
+            self.assertIn("check its work", d.reason_text)
+
+    def test_local_model_never_acts_on_risky_work(self):
+        for msg in ("deploy the site to vercel", "pay the stripe invoice", "delete my old invoices"):
+            d = pick(msg, candidates=all_out() + [LOCAL])
+            self.assertFalse(d.backup_acts, msg)    # read-only at most
+        self.assertEqual(pick("deploy the site to vercel", candidates=all_out() + [LOCAL]).reason_code,
+                         "fallback_default")
+
+    def test_local_model_never_takes_a_change_with_local_tools_off(self):
+        for msg in ("stop localhost", "fix the bug in app.js"):
+            d = pick(msg, candidates=all_out() + [LOCAL], settings={"local_tools": False})
             self.assertEqual(d.reason_code, "fallback_default", msg)
             self.assertFalse(d.backup, msg)
 
@@ -662,6 +694,56 @@ class TestFreeBackups(unittest.TestCase):
         self.assertIn("free_fallback must be true or false", errs)
         self.assertTrue(ar.normalize_settings(None)["free_fallback"])
         self.assertFalse(ar.normalize_settings({"free_fallback": False})["free_fallback"])
+
+
+class TestModelOrder(unittest.TestCase):
+    """Router 1.6.0: the order set in Settings decides among models at one level."""
+
+    def test_empty_order_keeps_the_built_in_choice(self):
+        self.assertEqual(pick("hi").provider_id, "claude-cli-haiku")
+        self.assertEqual(pick("hi", settings={"order": []}).provider_id, "claude-cli-haiku")
+
+    def test_order_beats_the_home_family(self):
+        d = pick("hi", settings={"order": ["codex-luna", "claude-cli-haiku"]})
+        self.assertEqual(d.provider_id, "codex-luna")
+
+    def test_order_never_lowers_the_level(self):
+        # A fast model at the top of the list still cannot take locked work.
+        d = pick("delete my old invoices", settings={"order": ["claude-cli-haiku", "codex", "claude-cli"]})
+        self.assertEqual(d.provider_id, "codex")
+        self.assertEqual(d.tier, TOP)
+
+    def test_next_in_order_takes_over_at_the_limit(self):
+        pool = [cand("codex-luna", LIGHT, eligible=False, why_not="ChatGPT is at its usage limit", limited=True)] + [
+            c for c in POOL if c["pid"] != "codex-luna"]
+        d = pick("hi", candidates=pool, settings={"order": ["codex-luna", "claude-cli-haiku"]})
+        self.assertEqual(d.provider_id, "claude-cli-haiku")
+
+    def test_unlisted_models_come_after_listed_ones(self):
+        d = pick("hi", settings={"order": ["codex-luna"]})
+        self.assertEqual(d.provider_id, "codex-luna")
+
+    def test_local_model_first_takes_quick_chat(self):
+        d = pick("hi", candidates=POOL + [LOCAL], settings={"order": ["ollama"]})
+        self.assertEqual(d.provider_id, "ollama")
+
+    def test_sticky_conversation_still_wins(self):
+        prev = {"provider_id": "claude-cli-haiku", "tier": LIGHT, "ts": NOW - 60, "category": "chat"}
+        d = pick("hi", prev=prev, settings={"order": ["codex-luna"]})
+        self.assertEqual(d.provider_id, "claude-cli-haiku")
+
+    def test_order_sets_the_backup_order(self):
+        d = pick("explain how tides work", candidates=all_out() + [GEM, LOCAL])
+        self.assertEqual(d.provider_id, "gemini")
+        d = pick("explain how tides work", candidates=all_out() + [GEM, LOCAL], settings={"order": ["ollama"]})
+        self.assertEqual(d.provider_id, "ollama")
+
+    def test_order_validation(self):
+        self.assertEqual(ar.validate_settings({"order": ["codex", "claude-cli"]})[1], [])
+        self.assertIn("order must be a list of model ids", ar.validate_settings({"order": "codex"})[1])
+        self.assertIn("order lists a model twice", ar.validate_settings({"order": ["a", "a"]})[1])
+        self.assertEqual(ar.normalize_settings({"order": ["a", "a", 3, "b"]})["order"], ["a", "b"])
+        self.assertEqual(ar.normalize_settings(None)["order"], [])
 
 
 class TestReselect(unittest.TestCase):

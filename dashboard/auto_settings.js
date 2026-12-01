@@ -5,7 +5,9 @@
 // round-trips through GET/POST /router/settings; the bridge validates
 // strictly, so a rejected value shows its error and the panel re-reads the
 // saved state. Only the Advanced open/closed state is kept in localStorage
-// (data.router.advancedOpen). No prompt text is ever shown: the routing log
+// (data.router.advancedOpen). The model list (router 1.6.0) is fed by the
+// bridge's candidates, so every installed model appears; its order is saved
+// as settings.order and decides which model wins among models at one level. No prompt text is ever shown: the routing log
 // reads ledger fields only.
 //
 // Loaded after app.js. Uses its globals when present: API_BASE, addLog,
@@ -58,6 +60,10 @@
     'lock.release': 'publishing or servers', 'lock.action': 'changes something',
     'lock.code_change': 'changing code', 'lock.crisis': 'taking care', 'lock.tools': 'needs tools',
   };
+  // Reasons only an extended build's router emits (not in the shared router's copy).
+  const EXTRA_REASON = { 'routine.sonnet': 'routine work' };
+  // Built-in display order inside a family: strongest first.
+  const TIER_ORDER = { top: 0, mid: 1, light: 2 };
   const ADV_KEY = 'data.router.advancedOpen';
 
   let _state = null;        // last GET /router/settings
@@ -117,21 +123,84 @@
     }).join('');
   }
 
-  function modelRows(s, cands) {
+  // Installed and signed up, so it belongs in the order list even while it is
+  // briefly unavailable (usage limit, signed out). Older bridges send no flag.
+  const isSetup = (c) => (c.setup !== undefined ? !!c.setup : !!c.eligible);
+
+  function cmpKeys(a, b) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] < b[i]) return -1;
+      if (a[i] > b[i]) return 1;
+    }
+    return 0;
+  }
+
+  // Every known model in the order Auto uses: the saved order first, then any
+  // model not placed yet in the built-in order (subscriptions with the home
+  // model's family leading, then free cloud backups, then models on this
+  // computer; strongest first inside a family).
+  function orderedCands() {
+    const cands = _state?.candidates || [];
+    const saved = _state?.settings?.order || [];
+    const pos = new Map(saved.map((pid, i) => [pid, i]));
+    const home = cands.find((c) => c.pid === _state?.default_provider);
+    const homeFam = home ? home.family : '';
+    const key = (c) => [
+      pos.has(c.pid) ? pos.get(c.pid) : saved.length,
+      c.reserve ? 1 : (c.local ? 2 : 0),
+      c.family === homeFam ? 0 : 1,
+      String(c.family || ''),
+      (c.reserve || c.local) ? Number(c.backup_rank ?? 9) : 0,
+      TIER_ORDER[c.tier] ?? 3,
+      String(c.label || c.pid).toLowerCase(),
+    ];
+    return cands.map((c) => [key(c), c]).sort((a, b) => cmpKeys(a[0], b[0])).map((x) => x[1]);
+  }
+
+  function roleTag(c) {
+    if (c.reserve) return ' <span class="auto-set-tag">free backup</span>';
+    if (c.local) return ' <span class="auto-set-tag">this computer</span>';
+    return '';
+  }
+
+  function modelRows(s, list) {
     const allowed = s.allowed || {}, ov = s.model_overrides || {};
-    return cands.map((c) => {
-      const pid = c.pid;
-      const on = c.eligible && allowed[pid] !== false;
+    if (!list.length) return `<tr><td colspan="5" class="auto-set-dim">No models are set up yet.</td></tr>`;
+    return list.map((c, i) => {
+      const pid = c.pid, name = esc(c.label);
+      const on = allowed[pid] !== false;
       const tier = TIER_NAME[c.tier] || 'not rated';
-      const sel = c.eligible
-        ? `<select data-auto-override="${esc(pid)}" aria-label="Treat ${esc(c.label)} as">${optionTags(
-          OVERRIDE_OPTS.map(([v, l]) => [v, v ? l : `Default (${tier})`]), ov[pid] || '')}</select>`
-        : `<span class="auto-set-dim">${esc(tier)}</span>`;
-      return `<tr class="${c.eligible ? '' : 'auto-set-off'}">`
-        + `<td><input type="checkbox" data-auto-allow="${esc(pid)}" aria-label="Auto may use ${esc(c.label)}"`
-        + `${on ? ' checked' : ''}${c.eligible ? '' : ' disabled'}></td>`
-        + `<td>${esc(c.label)}</td><td>${sel}</td><td class="auto-set-dim">${esc(modelStatus(c))}</td></tr>`;
+      const sel = `<select data-auto-override="${esc(pid)}" aria-label="Treat ${name} as">${optionTags(
+        OVERRIDE_OPTS.map(([v, l]) => [v, v ? l : `Default (${tier})`]), ov[pid] || '')}</select>`;
+      const move = (dir, glyph, word, off) => `<button type="button" class="auto-set-move" data-auto-move="${dir}"`
+        + ` data-auto-pid="${esc(pid)}" aria-label="Move ${name} ${word}"${off ? ' disabled' : ''}>${glyph}</button>`;
+      return `<tr class="${c.eligible && on ? '' : 'auto-set-off'}">`
+        + `<td class="auto-set-pos">${i + 1}</td>`
+        + `<td class="auto-set-moves">${move(-1, '&#9650;', 'up', i === 0)}${move(1, '&#9660;', 'down', i === list.length - 1)}</td>`
+        + `<td><label class="auto-set-name"><input type="checkbox" data-auto-allow="${esc(pid)}"`
+        + ` aria-label="Auto may use ${name}"${on ? ' checked' : ''}> <span>${name}${roleTag(c)}</span></label></td>`
+        + `<td>${sel}</td><td class="auto-set-dim">${esc(on ? modelStatus(c) : 'turned off')}</td></tr>`;
     }).join('');
+  }
+
+  function missingRows(list) {
+    return list.map((c) => `<tr><td>${esc(c.label)}</td>`
+      + `<td class="auto-set-dim">${esc(c.why_not || 'not available')}</td></tr>`).join('');
+  }
+
+  function moveModel(pid, dir) {
+    const full = orderedCands();
+    const ids = full.map((c) => c.pid).filter((id) => id.length <= 200);
+    const i = ids.indexOf(pid);
+    if (i < 0) return;
+    // Models that are not set up are hidden from the list, so step over them.
+    const setup = new Set(full.filter(isSetup).map((c) => c.pid));
+    let j = i + dir;
+    while (j >= 0 && j < ids.length && !setup.has(ids[j])) j += dir;
+    if (j < 0 || j >= ids.length) return;
+    ids.splice(i, 1);
+    ids.splice(j, 0, pid);
+    save({ order: ids }, 'Order saved.');
   }
 
   function fmtTime(ts) {
@@ -143,7 +212,7 @@
   function reasonText(r) {
     const code = r.route_reason || '';
     if (code.startsWith('cat.')) return CAT_LABEL[code.slice(4)] || code.slice(4);
-    return REASON[code] || code || '';
+    return REASON[code] || EXTRA_REASON[code] || code || '';
   }
 
   function logRows() {
@@ -167,7 +236,8 @@
     const root = $('auto-settings-root');
     if (!root || !_state) return;
     const s = _state.settings || {};
-    const cands = _state.candidates || [];
+    const all = orderedCands();
+    const ready = all.filter(isSetup), missing = all.filter((c) => !isSetup(c));
     const auto = s.mode === 'auto';
     root.innerHTML = `
       <h3 class="settings-h">Auto model choice</h3>
@@ -181,6 +251,25 @@
         <p class="settings-sub">${esc(BIAS_HELP[s.bias] || '')}</p>
         ${auto ? '' : '<p class="settings-sub">Auto is off. Your messages go to the model you pick. These choices are kept for when you turn Auto back on.</p>'}
       </div>
+      <div class="auto-set-body${auto ? '' : ' auto-set-paused'}">
+        <h4 class="auto-set-h4">Models and order</h4>
+        <p class="settings-sub">Auto first decides how strong a model each task needs, then uses the first ready
+          model at that level, top to bottom. Move a model up to prefer it, untick it to keep Auto away from it,
+          or change its level with Treat as. When every subscription model is at its usage limit, the free
+          backups take over in this same order. A conversation already under way keeps its model for the
+          time set under Advanced.</p>
+        <p class="settings-sub">Auto only uses your subscriptions, free tiers, and models on this computer,
+          never anything billed per use.</p>
+        <table class="auto-set-table auto-set-models">
+          <thead><tr><th>#</th><th>Order</th><th>Model</th><th>Treat as</th><th>Status</th></tr></thead>
+          <tbody>${modelRows(s, ready)}</tbody></table>
+        <div class="settings-opt-row">
+          <button type="button" class="settings-opt" data-auto-action="refresh-models">CHECK FOR NEW MODELS</button>
+          <button type="button" class="settings-opt" data-auto-action="reset-order"${(s.order || []).length ? '' : ' disabled'}>RESET ORDER</button>
+        </div>
+        ${missing.length ? `<details class="auto-set-missing"><summary>Not set up on this computer (${missing.length})</summary>
+          <table class="auto-set-table"><tbody>${missingRows(missing)}</tbody></table></details>` : ''}
+      </div>
       <p class="settings-sub auto-set-status" id="auto-set-status" role="status" aria-live="polite"></p>
       <details class="auto-set-adv" id="auto-set-adv"${advOpen() ? ' open' : ''}>
         <summary>Advanced</summary>
@@ -189,16 +278,6 @@
         <p class="settings-sub">Raise a kind of task to always get a stronger model, or lower it to save usage.
           Risky kinds are always answered by the strongest model and cannot be lowered.</p>
         <table class="auto-set-table"><tbody>${floorRows(s)}</tbody></table>
-
-        <h4 class="auto-set-h4">Models Auto may use</h4>
-        <p class="settings-sub">Auto only uses your subscriptions, free tiers, and models on this computer,
-          never anything billed per use. Untick a model to keep Auto away from it.</p>
-        <table class="auto-set-table auto-set-models">
-          <thead><tr><th>Use</th><th>Model</th><th>Treat as</th><th>Status</th></tr></thead>
-          <tbody>${modelRows(s, cands)}</tbody></table>
-        <div class="settings-opt-row">
-          <button type="button" class="settings-opt" data-auto-action="refresh-models">CHECK FOR NEW MODELS</button>
-        </div>
 
         <h4 class="auto-set-h4">Behaviour</h4>
         ${toggle('triage', s.triage, 'Quick check for unclear requests',
@@ -211,7 +290,9 @@
         ${toggle('auto_effort', s.auto_effort !== false, 'Pick the effort level for each request',
           'Only when Effort is set to Auto: quick requests think briefly, hard or risky ones think longer. An effort level you choose yourself always wins.')}
         ${toggle('free_fallback', s.free_fallback !== false, 'Use free backups when your subscriptions run out',
-          'When every subscription model is at its usage limit, a free model answers instead of stopping: the free Gemini tier first, then free OpenRouter models, then the model on this computer. Free backups never spend paid credits. OpenRouter and the model on this computer only read and answer; they never change anything.')}
+          'When every subscription model is at its usage limit, a free model answers instead of stopping, in the order of the model list above. Free backups never spend paid credits. OpenRouter only reads and answers; it never changes anything.')}
+        ${toggle('local_tools', s.local_tools !== false, 'Let the model on this computer make everyday changes',
+          'Only when it is the last backup left. It may edit files and run simple commands, but never publishes, deletes, or touches money, security, health or legal work. Check its work afterwards. Off means it only reads and answers.')}
         ${toggle('allow_step_down_on_limit', s.allow_step_down_on_limit,
           'Allow a weaker model when usage limits are hit')}
         ${toggle('show_model_names', s.show_model_names, 'Show model names on badges')}
@@ -243,11 +324,11 @@
     sub.textContent = auto ? 'Used when Auto has no better choice. Picking one here keeps Auto on.' : sub.dataset.autoOrig;
   }
 
-  async function load() {
+  async function load(rescan) {
     const root = $('auto-settings-root');
     if (!root) return;
     try {
-      const r = await fetch(`${base()}/router/settings`);
+      const r = await fetch(`${base()}/router/settings${rescan ? '?refresh=1' : ''}`);
       if (!r.ok) { root.hidden = true; return; }
       _state = await r.json();
     } catch { root.hidden = true; return; }
@@ -305,12 +386,11 @@
     setStatus('Checking for new models...');
     try {
       const r = await fetch(`${base()}/models/refresh`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      if (r.status === 404) {
-        setStatus('This build checks for new models when it starts.');
-      } else if (!r.ok) {
+      // Builds without the full model refresh still rescan local models below.
+      if (!r.ok && r.status !== 404) {
         setStatus(`Check failed: HTTP ${r.status}`, true);
       } else {
-        await load();
+        await load(true);
         setStatus('Model list is up to date.');
       }
     } catch (e) {
@@ -330,6 +410,10 @@
       loadLog();
     } else if (b.dataset.autoAction === 'refresh-models') {
       refreshModels(b);
+    } else if (b.dataset.autoAction === 'reset-order') {
+      save({ order: [] }, 'Back to the built-in order.');
+    } else if (b.dataset.autoMove) {
+      moveModel(b.dataset.autoPid, Number(b.dataset.autoMove));
     }
   }
 
