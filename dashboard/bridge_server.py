@@ -1311,6 +1311,7 @@ from model_capabilities import (
 import provider_failover as _failover   # subscription usage meter + usage-limit failover
 import openrouter_free as _orf          # OpenRouter free backup (shared with LCARS)
 import cli_resume as _cli_resume        # "continue" reopens a session cut off at the limit
+import keep_awake as _keep_awake        # stay awake while work runs (shared with LCARS)
 
 # Checked in order, like _load_env_files: the install folder's .env, then
 # the legacy hermes one. Re-read when a file changes, so a key added while
@@ -6288,9 +6289,11 @@ def _fire_standing_order(order: dict) -> None:
     _fire_standing_order_inner, unchanged."""
     if _crew:
         _crew.order_start(order, owner=_ACTIVE_USER)
+    awake = _keep_awake.acquire(f"standing order: {order.get('name', '?')}")
     try:
         _fire_standing_order_inner(order)
     finally:
+        _keep_awake.release(awake)
         if _crew:
             _crew.order_end(order)
 
@@ -11990,7 +11993,7 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
     # the next model Auto would pick, down to the free backups.
     def _run(pid, run_sse):
         return _failover.run_turn(
-            pid, message, project_path, run_sse,
+            pid, message, project_path, life.tap(run_sse),
             runner_for=_auto_takeover_runner if auto else _provider_runner,
             set_provider=_set_provider,
             provider_available=_provider_available,
@@ -11999,6 +12002,10 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
             announce=announce,
             default_provider=ACTIVE_PROVIDER,
             next_for=_auto_handoff_target if auto else None) or pid
+    # Stay awake until this turn ends, and record its output so a new message
+    # asks before replacing it. Both are released in finally.
+    awake = _keep_awake.acquire(f"chat turn: {kind}")
+    life = _PaneLife()
     try:
         retry = (auto and route.get("_auto_tier") in (_auto_router.LIGHT, _auto_router.MID)
                  and bool(_router_settings().get("escalation", True))
@@ -12015,6 +12022,8 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
         answered = _escalate_turn(route, reason, answered, message, project_path, sse, _run)
         return answered
     finally:
+        life.close()
+        _keep_awake.release(awake)
         try:
             _route_finish(route, answered, message)
         except Exception as e:
@@ -12664,6 +12673,69 @@ _session_turns = 0   # increments each exchange this session; starts at 0 so the
 # workspace pane while another pane is still streaming.
 _active_cli_procs: dict = {}
 _active_cli_procs_lock = threading.Lock()
+
+# Last output from each pane's running turn: pane key -> (turn_id, wall time).
+# Wall clock on purpose, so time the computer spent asleep counts as silence.
+# Set when a turn starts and on every event it streams, removed when it ends.
+# /chat_stream reads it to ask before a new message replaces a live reply.
+_pane_activity: dict[str, tuple[str, float]] = {}
+_LIVE_TURN_QUIET_SECS = 600
+
+
+def _live_turn_on_pane(key: str) -> dict | None:
+    """Report a turn still running in this pane that produced output within
+    _LIVE_TURN_QUIET_SECS. A frozen or hung turn (quiet longer than that, for
+    example across a sleep) is not reported, so a new message replaces it as
+    before. Only CLI turns count: those are the ones a new turn tree-kills."""
+    rec = _pane_activity.get(key)
+    if not rec:
+        return None
+    with _active_cli_procs_lock:
+        proc = _active_cli_procs.get(key)
+    if proc is None:
+        return None
+    try:
+        if proc.poll() is not None:
+            return None
+    except Exception:
+        return None
+    quiet = max(0.0, time.time() - rec[1])
+    if quiet > _LIVE_TURN_QUIET_SECS:
+        return None
+    return {"quiet_secs": int(quiet)}
+
+
+class _PaneLife:
+    """Tracks one turn's output time in _pane_activity. Create it on the
+    turn's thread after _bind_history(), wrap the turn's sse with tap(), and
+    call close() in a finally block."""
+
+    def __init__(self):
+        self.key = getattr(_history_state, "key", "")
+        self.turn_id = f"{time.time():.6f}-{threading.get_ident()}-{id(self)}"
+        self.closed = False
+        _pane_activity[self.key] = (self.turn_id, time.time())   # this turn now owns the pane
+
+    def _mine(self) -> bool:
+        if self.closed:
+            return False
+        cur = _pane_activity.get(self.key)
+        return cur is None or cur[0] == self.turn_id
+
+    def tap(self, sse):
+        def _tapped(event_type, text):
+            # Any event counts as life. A replaced turn's late events must not
+            # overwrite the record of the turn that replaced it.
+            if self._mine():
+                _pane_activity[self.key] = (self.turn_id, time.time())
+            return sse(event_type, text)
+        return _tapped
+
+    def close(self) -> None:
+        self.closed = True
+        cur = _pane_activity.get(self.key)
+        if cur is not None and cur[0] == self.turn_id:
+            _pane_activity.pop(self.key, None)
 
 def _cli_spawn_kwargs(posix: bool | None = None) -> dict:
     """Popen keyword arguments for every chat-brain CLI subprocess.
@@ -16890,6 +16962,17 @@ class Handler(BaseHTTPRequestHandler):
             if not message and not attachments:
                 self._json({"error": "no message"}, 400)
                 return
+            # A reply still running in this pane (the page may have stopped
+            # listening, e.g. after the computer slept): starting a new turn
+            # would tree-kill it, so ask first. The dashboard resends with
+            # replace=true once the user says to stop it.
+            if not data.get("replace"):
+                live = _live_turn_on_pane(_history_key(project_path, pane_id))
+                if live:
+                    log.info(f"[chat_stream] reply still running in this pane, asking before replacing it: {live}")
+                    self._json({"error": "A reply is still running in this window.",
+                                "busy": True, **live}, 409)
+                    return
             if not req_provider and _auto_mode_on():
                 req_provider = "auto"          # Auto mode: a blank choice means Auto
             if req_provider and req_provider not in PROVIDERS and req_provider != "auto":
