@@ -232,7 +232,7 @@ class LoggingTests(unittest.TestCase):
         end = SOURCE.index('log = logging.getLogger("bridge")', start)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
                 patch.object(logging, "basicConfig") as configure, patch.object(logging, "getLogger") as logger:
-            scope = dict(logging=logging, os=os, LOG_FILE=Path(tmp) / "bridge.log")
+            scope = dict(logging=logging, os=os, threading=threading, time=time, LOG_FILE=Path(tmp) / "bridge.log")
             exec(SOURCE[start:end], scope)
             handler = scope["_log_handler"]
             try:

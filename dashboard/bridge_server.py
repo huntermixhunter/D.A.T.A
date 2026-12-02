@@ -116,6 +116,85 @@ for _noisy in ("httpx", "httpcore", "telegram", "urllib3", "asyncio",
                "apscheduler", "PIL", "websockets", "selenium", "hpack"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
+# Third-party error spam still gets through, because ERROR > WARNING. A polling
+# loop that re-raises a network error every ~30s for as long as DNS is down
+# carries a ~135-line chained traceback each time and can bury a whole log. This
+# filter keeps the signal (you still see that it is failing, and how often)
+# while dropping the repetition:
+#   - the traceback is flattened to a single "| ExcType: message" suffix
+#   - identical records collapse to one line per window, carrying a count
+# It is scoped to third-party namespaces only; the bridge's own log lines
+# are never touched.
+_FLOOD_NAMESPACES = frozenset((
+    "telegram", "httpx", "httpcore", "urllib3", "asyncio",
+    "apscheduler", "websockets", "selenium", "hpack", "PIL",
+))
+_FLOOD_WINDOW_SEC = 600  # 10 minutes
+
+
+class _FloodCollapseFilter(logging.Filter):
+    """Collapse repeated third-party WARNING+ records into one line/window."""
+
+    def __init__(self):
+        super().__init__()
+        self._state = {}  # key -> [window_start_ts, suppressed_since]
+        self._lock = threading.Lock()
+
+    def filter(self, record):
+        if record.levelno < logging.WARNING:
+            return True
+        if record.name.split(".", 1)[0] not in _FLOOD_NAMESPACES:
+            return True
+
+        suffix = ""
+        if record.exc_info and record.exc_info[0] is not None:
+            try:
+                suffix = " | %s: %s" % (
+                    record.exc_info[0].__name__,
+                    str(record.exc_info[1]).splitlines()[0][:200],
+                )
+            except Exception:
+                suffix = " | <unprintable exception>"
+            record.exc_info = None   # drop the traceback wall
+            record.exc_text = None
+
+        try:
+            base = record.getMessage()
+        except Exception:
+            base = str(record.msg)
+
+        key = (record.name, record.levelno, base[:200], suffix[:200])
+        now = time.time()
+        with self._lock:
+            st = self._state.get(key)
+            if st is not None and (now - st[0]) < _FLOOD_WINDOW_SEC:
+                st[1] += 1
+                return False  # inside the window: swallow it
+            prior = st[1] if st else 0
+            self._state[key] = [now, 0]
+            if len(self._state) > 256:  # hard-bounded; evict cold keys
+                for k, v in list(self._state.items()):
+                    if (now - v[0]) >= _FLOOD_WINDOW_SEC:
+                        self._state.pop(k, None)
+                # Expiry alone is not a bound: 1000 *distinct* fresh errors
+                # would all stay resident. Evict oldest-first until capped.
+                if len(self._state) > 256:
+                    for k, _v in sorted(
+                        self._state.items(), key=lambda kv: kv[1][0]
+                    )[: len(self._state) - 256]:
+                        self._state.pop(k, None)
+
+        if prior:
+            suffix += " [+%d identical suppressed in the previous %dm]" % (
+                prior, _FLOOD_WINDOW_SEC // 60)
+        if suffix:
+            record.msg = base + suffix
+            record.args = ()
+        return True
+
+
+_log_handler.addFilter(_FloodCollapseFilter())
+
 log = logging.getLogger("bridge")
 log.info("Bridge server starting up")
 
@@ -720,6 +799,10 @@ def _update_user_profile(uid: str, data: dict) -> dict:
 # dashboard HTML/JS/CSS) are always served. Set via env var or .env file.
 # Empty / unset = no auth (backward compatible for localhost-only use).
 DATA_BRIDGE_TOKEN = os.environ.get("DATA_BRIDGE_TOKEN", "").strip()
+# Curl fragment for the CLI-mode escape hatches in the system prompt. When a
+# token is configured, every documented curl MUST carry it or the call returns
+# 401 and the model reports success for work that never started.
+_AUTH_CURL = (" -H 'X-Data-Token: " + DATA_BRIDGE_TOKEN + "'") if DATA_BRIDGE_TOKEN else ""
 PYTHON_EXE  = Path(sys.executable)   # the interpreter running this bridge
 PORT = int(os.environ.get("DATA_PORT", "7777"))
 
@@ -1022,6 +1105,53 @@ def seed_crew_agents(force: bool = False) -> list:
     except Exception as e:
         log.warning("[crew] seed_crew_agents failed: %s", e)
     return written
+
+
+def backfill_crew_models() -> list:
+    """Add the missing `model:` line to officer files written by an older build.
+
+    Earlier releases seeded officer files with no model tier, and seeding never
+    overwrites an existing file, so those installs would never gain one. This
+    inserts `model: <tier>` right after `name:` ONLY when the file starts with a
+    frontmatter block that has a `name:` line matching the officer and no
+    `model:` line. Nothing else in the file is touched, and a file the Captain
+    already gave a model (or removed the frontmatter from) is left alone.
+    Returns the officer ids that were updated."""
+    updated = []
+    try:
+        agents_dir = crew_agents_dir()
+        for cid, model in CREW_MODELS.items():
+            target = agents_dir / f"{cid}.md"
+            if not target.is_file():
+                continue
+            try:
+                raw = target.read_bytes().decode("utf-8")   # bytes: keep CRLF exactly
+            except Exception:
+                continue
+            nl = "\r\n" if "\r\n" in raw else "\n"
+            lines = raw.split(nl)
+            if not lines or lines[0].strip() != "---":
+                continue
+            try:
+                end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+            except StopIteration:
+                continue
+            front = lines[1:end]
+            if any(re.match(r"\s*model\s*:", ln, re.IGNORECASE) for ln in front):
+                continue
+            name_at = next((i for i, ln in enumerate(front)
+                            if re.match(rf"\s*name\s*:\s*{re.escape(cid)}\s*$", ln, re.IGNORECASE)), None)
+            if name_at is None:
+                continue
+            lines.insert(1 + name_at + 1, f"model: {model}")
+            try:
+                target.write_text(nl.join(lines), encoding="utf-8", newline="")
+                updated.append(cid)
+            except Exception as e:
+                log.warning("[crew] could not add model to %s: %s", target, e)
+    except Exception as e:
+        log.warning("[crew] backfill_crew_models failed: %s", e)
+    return updated
 
 
 # "Computer stop" interrupt — utterances that abort voice playback instead of
@@ -3915,9 +4045,13 @@ def _normalize_content_to_string(content) -> str:
     return str(content)
 
 
-def _archive_turn(pane: str, role: str, content) -> None:
+def _archive_turn(pane: str, role: str, content, ts: str = "",
+                  extra: dict | None = None) -> None:
     """Append one turn to the permanent archive. Best-effort; never raises
-    out — chat must keep working even if disk is full or the file is locked."""
+    out — chat must keep working even if disk is full or the file is locked.
+    `ts` overrides the timestamp (used when recovering an interrupted turn so
+    it sorts at the moment it actually happened). `extra` adds marker fields
+    such as turn_state ('started' / 'interrupted') or kind ('resume_digest')."""
     try:
         content_str = _normalize_content_to_string(content)
         if not content_str.strip():
@@ -3925,14 +4059,183 @@ def _archive_turn(pane: str, role: str, content) -> None:
         rec = {
             "pane":    pane or "(main)",
             "role":    role or "?",
-            "ts":      datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "ts":      ts or datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "content": content_str,
         }
+        if extra:
+            for k, v in extra.items():
+                rec.setdefault(k, v)
         with _archive_lock:
             with open(CONVERSATION_ARCHIVE_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:
         log.warning(f"[archive] turn append failed: {e}")
+
+
+def _norm_turn_text(s) -> str:
+    return " ".join(str(s or "").split())
+
+
+def _archive_history_item(pane: str, item) -> None:
+    """Archive one item appended to conversation_history. A user turn that the
+    turn journal already wrote ahead is not written twice. An assistant turn
+    marks the current turn's reply as saved, and is tagged when it answered a
+    resume question so the next resume digest can skip it."""
+    if not isinstance(item, dict):
+        _archive_turn(pane, "?", item)
+        return
+    role = item.get("role", "?")
+    content = item.get("content", "")
+    extra = None
+    if role == "user":
+        pre = getattr(_history_state, "prearchived_user", None)
+        if pre is not None and isinstance(content, str) and _norm_turn_text(content) == pre:
+            _history_state.prearchived_user = None   # write-ahead already recorded it
+            return
+    elif role == "assistant":
+        _history_state.turn_reply_archived = True
+        if getattr(_history_state, "resume_fired", False):
+            extra = {"kind": "resume_digest"}
+    _archive_turn(pane, role, content, extra=extra)
+
+
+# ── Turn journal: never lose the turn that was in flight ─────────────────────
+# Runners save the user message and the reply together, only after the reply
+# finishes. A turn the Captain stopped, one replaced by a newer turn, or one
+# killed because the dashboard restarted was never recorded at all, and that
+# is usually the exact thing he was last working on. The journal writes the
+# user message to the archive the moment the turn starts, checkpoints the
+# streamed reply to inflight_turns.json every few seconds, archives the partial
+# reply as interrupted if the runner ends without saving, and on the next boot
+# turns any checkpoint left behind by a killed bridge into an archive entry.
+_inflight_lock = threading.Lock()
+_INFLIGHT_CHECKPOINT_SECS = 4.0
+_INFLIGHT_TAIL_CHARS = 3000
+
+
+def _inflight_file() -> Path:
+    return CONVERSATION_ARCHIVE_FILE.with_name("inflight_turns.json")
+
+
+def _inflight_update(path: Path, turn_id: str, rec: dict | None) -> None:
+    """Set (rec) or remove (None) one in-flight entry. Best-effort."""
+    try:
+        with _inflight_lock:
+            data = {}
+            if path.exists():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8") or "{}")
+                except Exception:
+                    data = {}
+            if not isinstance(data, dict):
+                data = {}
+            if rec is None:
+                if turn_id not in data:
+                    return
+                data.pop(turn_id, None)
+            else:
+                data[turn_id] = rec
+            if data:
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+            elif path.exists():
+                path.unlink()
+    except Exception as e:
+        log.warning(f"[journal] inflight update failed: {e}")
+
+
+def _interrupted_reply_text(partial: str, why: str) -> str:
+    partial = (partial or "").strip()
+    if partial:
+        return f"[Interrupted: {why} before this reply finished. Progress so far:]\n{partial}"
+    return f"[Interrupted: {why} before a reply was produced.]"
+
+
+def _recover_interrupted_turns() -> None:
+    """Boot-time sweep: every entry still in inflight_turns.json belongs to a
+    turn whose bridge died mid-reply. Archive its partial reply (stamped with
+    the last checkpoint time) so the resume digest and recall can see it."""
+    path = _inflight_file()
+    try:
+        with _inflight_lock:
+            if not path.exists():
+                return
+            try:
+                data = json.loads(path.read_text(encoding="utf-8") or "{}")
+            except Exception:
+                data = {}
+            path.unlink()
+        if not isinstance(data, dict):
+            return
+        for rec in sorted(data.values(), key=lambda r: r.get("ts_last", "")):
+            _archive_turn(
+                rec.get("pane", "(main)"), "assistant",
+                _interrupted_reply_text(rec.get("partial", ""), "the dashboard restarted"),
+                ts=rec.get("ts_last", ""), extra={"turn_state": "interrupted"})
+        if data:
+            log.info(f"[journal] recovered {len(data)} interrupted turn(s) into the archive")
+    except Exception as e:
+        log.warning(f"[journal] interrupted-turn recovery failed: {e}")
+
+
+class _TurnJournal:
+    """Write-ahead record for one chat turn. Create it on the turn's worker
+    thread after _bind_history(), wrap the turn's sse with tap(), and call
+    close() in a finally block."""
+
+    def __init__(self, message: str):
+        self.pane = getattr(_history_state, "key", "") or "(main)"
+        self.path = _inflight_file()
+        self.turn_id = f"{time.time():.6f}-{threading.get_ident()}-{id(self)}"
+        self.ts_start = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.tail = ""
+        self.last_flush = 0.0
+        self.active = bool(isinstance(message, str) and message.strip())
+        _history_state.turn_reply_archived = False
+        _history_state.resume_fired = False
+        _history_state.prearchived_user = None
+        if self.active:
+            _archive_turn(self.pane, "user", message, ts=self.ts_start,
+                          extra={"turn_state": "started"})
+            _history_state.prearchived_user = _norm_turn_text(message)
+            self._checkpoint(force=True)
+
+    def _checkpoint(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_flush < _INFLIGHT_CHECKPOINT_SECS:
+            return
+        self.last_flush = now
+        _inflight_update(self.path, self.turn_id, {
+            "pane": self.pane,
+            "ts_start": self.ts_start,
+            "ts_last": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "partial": self.tail,
+        })
+
+    def tap(self, sse):
+        if not self.active:
+            return sse
+        def _tapped(event_type, text):
+            if event_type == "token" and text:
+                self.tail = (self.tail + str(text))[-_INFLIGHT_TAIL_CHARS:]
+                self._checkpoint()
+            return sse(event_type, text)
+        return _tapped
+
+    def close(self) -> None:
+        if not self.active:
+            return
+        try:
+            if not getattr(_history_state, "turn_reply_archived", False):
+                _archive_turn(self.pane, "assistant",
+                              _interrupted_reply_text(self.tail, "the turn was stopped"),
+                              extra={"turn_state": "interrupted"})
+        finally:
+            _inflight_update(self.path, self.turn_id, None)
+            _history_state.prearchived_user = None
+            _history_state.resume_fired = False
+            self.active = False
 
 
 class _ConversationHistoryProxy:
@@ -3950,18 +4253,12 @@ class _ConversationHistoryProxy:
     def append(self, item):
         self._target().append(item)
         pane = getattr(_history_state, "key", "") or "(main)"
-        if isinstance(item, dict):
-            _archive_turn(pane, item.get("role", "?"), item.get("content", ""))
-        else:
-            _archive_turn(pane, "?", item)
+        _archive_history_item(pane, item)
     def extend(self, items):
         pane = getattr(_history_state, "key", "") or "(main)"
         for it in items:
             self._target().append(it)
-            if isinstance(it, dict):
-                _archive_turn(pane, it.get("role", "?"), it.get("content", ""))
-            else:
-                _archive_turn(pane, "?", it)
+            _archive_history_item(pane, it)
     def __getattr__(self, name):       return getattr(self._target(), name)
     def __iter__(self):                return iter(self._target())
     def __len__(self):                 return len(self._target())
@@ -4019,6 +4316,10 @@ def _bootstrap_conversation_archive() -> None:
 
 
 _bootstrap_conversation_archive()
+# _recover_interrupted_turns() runs from the startup block under
+# `if __name__ == "__main__"` at the bottom of this file, never at import: a
+# test or another module importing bridge_server must not sweep the live
+# in-flight file or write "interrupted" notes for turns still running.
 
 CLAUDE_SKILLS_DIR = Path.home() / ".claude" / "skills"
 
@@ -4300,6 +4601,22 @@ def _active_captain_block() -> str:
             f"context names a different one explicitly.\n\n"
         )
     return f"## Active Captain\nYou are speaking with **{title}**.\n\n"
+
+
+# Defined before _load_soul: _SOUL_CLI is built at import time and calls this.
+def _background_job_pane_context() -> str:
+    """Give CLI callers the exact chat-window key instead of making them guess."""
+    pane = getattr(_history_state, "key", None)
+    if pane is None:
+        return ""
+    return (
+        "\n\n**Background job routing for this turn:** Every /jobs/start request "
+        "must include this exact JSON field: " + json.dumps({"pane": pane}) +
+        ". It is the history key of the chat window you are answering in, and it "
+        "decides where the finished job's report is posted. Copy it unchanged even "
+        "when the job uses a different cwd. A folder path alone cannot identify "
+        "one of several chats in that folder. Do not omit it or substitute cwd."
+    )
 
 
 def _load_soul(mode: str = "api") -> str:
@@ -4687,8 +5004,44 @@ def _load_soul(mode: str = "api") -> str:
         f"Cron format: 5 fields `min hr dom mon dow`. Examples: `0 8 * * *` = daily 08:00; "
         f"`*/15 * * * *` = every 15 min; `0 9 * * 1-5` = weekdays 09:00; `0 */2 * * *` = every 2 hours. "
         f"Pick the active provider unless the Captain names a different one. "
-        f"After the marker, confirm the order in one short line."
+        f"After the marker, confirm the order in one short line.\n\n"
+        f"## LONG-RUNNING WORK: start a background job, then END YOUR TURN\n"
+        f"Anything that will take more than about 60 seconds (installers, "
+        f"downloads, builds, test suites, scrapes, transcodes, model pulls, long "
+        f"scripts) must NOT be run inline and must NOT be backgrounded with `&` or a "
+        f"detached shell. Those are children of your CLI subprocess, and that process "
+        f"tree is force-killed the moment your turn ends. The work dies silently and "
+        f"the Captain is never told.\n"
+        f"Instead hand the work to the BRIDGE, which is a long-lived process and "
+        f"outlives every turn. Use the `start_background_job` tool. When the job exits, "
+        f"the bridge automatically posts the result into the Captain's chat pane with a "
+        f"sound and a desktop notification. **You do not have to stay alive, poll, sleep, "
+        f"or check back.** Start it, tell the Captain in one line that he will be "
+        f"notified when it finishes, and end your turn.\n"
+        f"`notify` defaults to `raw`: the result is posted straight into the pane, free "
+        f"and instant. Set it to `narrate` when raw output would be meaningless to the "
+        f"Captain and needs interpreting. That posts the raw result AND spends one extra "
+        f"LLM turn so you summarize it in your own voice. Add `notify_telegram: true` "
+        f"when he is likely away from the desk.\n"
+        f"Use `check_background_jobs` ONLY when the Captain asks what is running. "
+        f"Finished jobs announce themselves, so polling is pure waste.\n\n"
+        f"**CLI-mode escape hatch** (claude-cli, codex, gemini: these tools are not in "
+        f"your toolset, so use your shell tool to hit the bridge over HTTP):\n"
+        f"  Start:  curl -s -X POST{_AUTH_CURL} -H 'Content-Type: application/json' -d "
+        f"'{{\"command\":\"your command here\",\"label\":\"Driver download\",\"notify\":\"raw\"}}' "
+        f"http://localhost:{PORT}/jobs/start\n"
+        f"  List:   curl -s{_AUTH_CURL} http://localhost:{PORT}/jobs\n"
+        f"  Detail: curl -s{_AUTH_CURL} http://localhost:{PORT}/jobs/<job_id>\n"
+        f"  Cancel: curl -s -X POST{_AUTH_CURL} http://localhost:{PORT}/jobs/<job_id>/cancel\n"
+        f"Check the response. A job that started returns the job id; anything else "
+        f"(401, connection refused) means it did NOT start, so tell the Captain that "
+        f"rather than promising a report that will never come.\n"
+        f"Optional fields on start: `cwd`, `shell` (powershell|cmd|bash|none), "
+        f"`timeout` (seconds, 0 = unlimited), `notify_telegram`, and `pane` (the "
+        f"chat window's history key, which overrides pane auto-detection when "
+        f"two panes are mid-turn at once)."
     )
+    soul += _background_job_pane_context()
 
     if VOICE_CONVERSATION_MODE:
         soul += (
@@ -4852,10 +5205,12 @@ TOOLS = [
     },
     {
         "name": "recall_memory",
-        "description": "Read your full persistent memory file to review everything you have remembered across sessions.",
+        "description": "Read your persistent memory file. With no query it returns everything you have remembered across sessions; with a query it returns only the sections that mention it.",
         "input_schema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "query": {"type": "string", "description": "Optional topic to look up, e.g. 'projects'. Leave empty for the whole file."}
+            },
             "required": []
         }
     },
@@ -5376,6 +5731,53 @@ TOOLS.append({
 })
 
 
+# ── start_background_job / check_background_jobs ──
+# Long work that must outlive the current turn. The bridge owns the process,
+# so it is not killed when the provider CLI subprocess exits, and the Captain
+# is notified in chat automatically the moment it finishes.
+TOOLS.append({
+    "name": "start_background_job",
+    "description": (
+        "Run a long command in the background and get an AUTOMATIC report in chat when it finishes. "
+        "Use for anything that takes more than ~60 seconds: installers, downloads, builds, "
+        "test suites, scrapes, transcodes, model pulls, long scripts. "
+        "The bridge owns the process, so it survives the end of this turn, unlike a backgrounded "
+        "shell command, which gets force-killed with the turn. "
+        "After calling this, END YOUR TURN normally and tell the Captain he will be notified. "
+        "Do NOT poll it, do NOT sleep, do NOT stall the turn waiting for it."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "command":  {"type": "string", "description": "The command line to run. Written for PowerShell on Windows and sh elsewhere unless you set `shell`."},
+            "label":    {"type": "string", "description": "Short human title shown to the Captain, e.g. 'Model download'. Always set this."},
+            "cwd":      {"type": "string", "description": "Working directory. Defaults to the active project folder."},
+            "pane":     {"type": "string", "description": "Exact chat history key from this turn's routing context, when one is given. Never substitute the working directory."},
+            "shell":    {"type": "string", "description": "One of: powershell (default on Windows), cmd, bash, sh, none (exec argv directly, no shell)."},
+            "timeout":  {"type": "integer", "description": "Hard kill after N seconds. 0 or omitted = no limit."},
+            "notify":   {"type": "string", "description": "'raw' (default) posts the result straight into the chat pane, free and instant. 'narrate' additionally spends one LLM turn so you summarize the result in your own voice."},
+            "notify_telegram": {"type": "boolean", "description": "Also DM the result to the Captain on Telegram. Default false."},
+        },
+        "required": ["command", "label"],
+    },
+})
+
+TOOLS.append({
+    "name": "check_background_jobs",
+    "description": (
+        "List background jobs and their status, or inspect one job's live output tail. "
+        "Use only when the Captain ASKS what is running. Finished jobs report themselves "
+        "automatically, so you never need to poll this."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "job_id": {"type": "string", "description": "Omit to list all recent jobs. Supply an id to get full detail plus a live output tail."},
+        },
+    },
+})
+
+
 # ── Tool executors ────────────────────────────────────────
 
 def _ws_clean(s: str) -> str:
@@ -5634,12 +6036,25 @@ def tool_web_extract(url: str, opener=None) -> str:
         return f"Extract error: {e}"
 
 
+# A log is read for what just happened, so read_file returns its newest lines.
+# Sized under the local models' tool-result cap, which keeps the head of a
+# result: a multi-megabyte bridge.log used to come back as its oldest lines.
+_READ_LOG_TAIL_CHARS = 4500
+
+
 def tool_read_file(path: str) -> str:
     try:
         p = Path(path)
         if not p.exists():
             return f"File not found: {path}"
         content = p.read_text(encoding="utf-8", errors="replace")
+        if p.suffix.lower() == ".log" and len(content) > _READ_LOG_TAIL_CHARS:
+            tail = content[-_READ_LOG_TAIL_CHARS:]
+            nl = tail.find("\n")
+            if 0 <= nl < 500:
+                tail = tail[nl + 1:]
+            return (f"[Log file of {len(content):,} chars: showing only its newest "
+                    f"{tail.count(chr(10)) + 1} lines, oldest first]\n{tail}")
         if len(content) > 20000:
             content = content[:20000] + "\n…[truncated]"
         return content
@@ -6441,6 +6856,608 @@ def _scheduler_loop() -> None:
             log.exception(f"[orders] scheduler tick failed: {e}")
         time.sleep(30)
 
+
+# ═══════════════════════════════════════════════════════════
+# BACKGROUND JOBS: work that outlives the turn that started it
+#
+# A CLI provider's child processes are tree-killed the moment its turn ends,
+# so an installer, build, test suite or scrape started "in the background"
+# from inside a turn silently vanishes. Instead the model hands the command to
+# the bridge (tool `start_background_job`, or POST /jobs/start from a CLI
+# shell). The bridge is a long-lived process, so a job it spawns survives any
+# number of turns. A watcher thread waits on the process, captures its output
+# to log files, and when it exits pushes a `job_finished` UI event, which the
+# dashboard renders as a report card in the pane that started it. Optionally
+# it can also fire a fresh LLM turn so the result is narrated in the
+# assistant's own voice.
+#
+# UI events are fanned out to every open dashboard tab, but a tab that was
+# closed or reloading would miss one. So finished jobs are also persisted with
+# an `announced` flag, exposed read-only at GET /jobs/pending, and only marked
+# delivered by an explicit POST /jobs/<id>/ack from the dashboard once it has
+# rendered the report.
+#
+# State lives at the install root (outside dashboard/, which the self-updater
+# syncs): background_jobs.json plus one log pair per job under job_logs/.
+# ═══════════════════════════════════════════════════════════
+
+BG_JOBS_DIR  = PROJECT_DIR / "job_logs"
+BG_JOBS_FILE = PROJECT_DIR / "background_jobs.json"
+_bg_jobs: dict = {}              # job_id -> job dict (includes live "proc")
+_bg_jobs_lock = threading.Lock()
+_bg_job_seq = 0
+_BG_KEEP     = 40                # max jobs retained in the registry
+_BG_TAIL     = 4000              # chars of output kept per stream
+
+def _bg_public(job: dict) -> dict:
+    """Serializable view of a job; drops the live Popen handle."""
+    return {k: v for k, v in job.items()
+            if k not in ("proc", "thread", "_out_fh", "_err_fh")}
+
+_bg_save_lock = threading.Lock()   # separate from _bg_jobs_lock: keep that one narrow
+
+def _bg_save() -> None:
+    """Persist the registry ATOMICALLY.
+
+    Two watchers finishing at once used to be able to interleave their
+    truncate-and-write and leave torn JSON on disk; so could a crash
+    mid-write. _bg_load treats a parse error as "no history", which would
+    silently discard every undelivered report, the exact loss this feature
+    exists to prevent. Write to a temp file, then os.replace (atomic on both
+    Windows and POSIX), serialized by its own lock."""
+    try:
+        BG_JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with _bg_jobs_lock:
+            snapshot = [_bg_public(j) for j in _bg_jobs.values()]
+        blob = json.dumps(snapshot, indent=2, default=str)
+        tmp = BG_JOBS_FILE.with_suffix(".json.tmp")
+        with _bg_save_lock:
+            tmp.write_text(blob, encoding="utf-8")
+            os.replace(str(tmp), str(BG_JOBS_FILE))
+    except Exception as e:
+        log.warning(f"[jobs] save failed: {e}")
+
+
+def _infer_active_pane() -> str:
+    """Best-effort attribution when a caller does not name its pane.
+
+    A tool call made from inside a turn arrives as a separate HTTP request,
+    so it has no thread-local history binding. Native tools do have that
+    binding and must use it before considering other active subprocesses.
+    Multiple active panes without an explicit origin stay unassigned."""
+    bound = getattr(_history_state, "key", None)
+    if bound is not None:
+        return bound
+    try:
+        with _active_cli_procs_lock:
+            live = [k for k, p in _active_cli_procs.items()
+                    if p is not None and p.poll() is None]
+        if len(live) == 1:
+            return live[0]
+        if len(live) > 1:
+            return "::unassigned"
+    except Exception:
+        pass
+    return ""
+
+def _bg_tail(path, limit: int = _BG_TAIL) -> str:
+    """Last `limit` characters of a log file, WITHOUT reading the whole file.
+
+    The listed use cases (model pulls, transcodes, verbose installers) can
+    emit gigabytes to stdout, and this runs on every finish, every GET /jobs
+    and every check_background_jobs. Reading it all in to slice the tail
+    would OOM the bridge. Seek to a bounded window from the end instead;
+    over-read by 4x so multi-byte UTF-8 still decodes cleanly, then drop any
+    partial leading character."""
+    try:
+        path = Path(path)
+        if not path.exists():
+            return ""
+        size = path.stat().st_size
+        window = max(0, min(size, limit * 4 + 64))
+        with open(path, "rb") as fh:
+            if window < size:
+                fh.seek(size - window)
+            raw = fh.read(window)
+        if window < size:
+            # Drop a possibly-truncated first character.
+            raw = raw.lstrip(b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a"
+                             b"\x8b\x8c\x8d\x8e\x8f")
+        data = raw.decode("utf-8", errors="replace")
+        return data[-limit:] if len(data) > limit else data
+    except Exception:
+        return ""
+
+def _bg_prune() -> None:
+    """Keep the registry bounded. Drop the oldest FINISHED jobs first so a
+    long-running job is never evicted out from under its own watcher, and
+    delete the evicted jobs' log files so job_logs/ cannot grow without
+    limit. A job whose report has not been delivered yet is never evicted:
+    losing it would reintroduce the silent-failure this feature exists to
+    prevent. File deletion happens AFTER the lock is released."""
+    doomed: list = []
+    with _bg_jobs_lock:
+        if len(_bg_jobs) <= _BG_KEEP:
+            return
+        # Safety valve: if the dashboard is never opened, nothing is ever
+        # marked announced. Past 3x the cap, evict oldest-finished regardless
+        # so an unattended bridge cannot grow the registry without bound.
+        relax = len(_bg_jobs) > _BG_KEEP * 3
+        done = sorted(
+            (j for j in _bg_jobs.values()
+             if j.get("status") != "running" and (relax or j.get("announced"))),
+            key=lambda j: j.get("finished_at") or j.get("started_at") or 0)
+        for j in done[: max(0, len(_bg_jobs) - _BG_KEEP)]:
+            doomed.append(_bg_jobs.pop(j["id"], None))
+    for j in doomed:
+        if not j:
+            continue
+        for key in ("stdout_path", "stderr_path"):
+            try:
+                pth = j.get(key)
+                if pth:
+                    Path(pth).unlink(missing_ok=True)
+            except Exception:
+                pass
+    if doomed:
+        # Persist the eviction, otherwise the file keeps advertising jobs
+        # whose logs have already been deleted.
+        _bg_save()
+
+
+def _bg_sweep_logs(max_age_days: int = 14) -> None:
+    """Delete stray job logs left behind by a crash or an old build. Runs
+    once at startup; bounded by age so a live job's log is never touched."""
+    try:
+        if not BG_JOBS_DIR.is_dir():
+            return
+        cutoff = time.time() - max_age_days * 86400
+        removed = 0
+        for f in BG_JOBS_DIR.glob("job-*.log"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+        if removed:
+            log.info(f"[jobs] swept {removed} log file(s) older than {max_age_days}d")
+    except Exception as e:
+        log.warning(f"[jobs] log sweep failed: {e}")
+
+def _bg_finish(job: dict) -> None:
+    """Called by the watcher once the process has exited. Records the result
+    and pushes it to the dashboard. This is the report-back."""
+    jid = job["id"]
+    rc  = job.get("exit_code")
+    job["finished_at"] = time.time()
+    job["duration"]    = round(job["finished_at"] - job.get("started_at", job["finished_at"]), 1)
+    job["stdout"]      = _bg_tail(job["stdout_path"])
+    job["stderr"]      = _bg_tail(job["stderr_path"])
+    # Same lock as _bg_cancel: it may be setting "cancelled" right now, and
+    # an unlocked read-then-write here would clobber it back to ok/failed.
+    with _bg_jobs_lock:
+        if job.get("status") not in ("cancelled", "timeout"):
+            job["status"] = "ok" if rc == 0 else "failed"
+        job["announced"] = False
+    log.info(f"[jobs] {jid} {job['status']} rc={rc} in {job['duration']}s - {job['label']!r}")
+    _bg_save()
+
+    _push_ui_event("job_finished", {
+        "id":        jid,
+        "label":     job["label"],
+        "status":    job["status"],
+        "exit_code": rc,
+        "duration":  job["duration"],
+        "command":   job["command"],
+        "cwd":       job["cwd"],
+        "pane":      job.get("pane", ""),
+        "stdout":    job["stdout"][-2000:],
+        "stderr":    job["stderr"][-1200:],
+        "log_path":  job["stdout_path"],
+    })
+
+    # Optional Telegram push so the Captain hears about it away from the desk.
+    # Delivery is bound to the profile that started the job (see telegram_bot).
+    if job.get("notify_telegram"):
+        try:
+            import telegram_bot
+            icon = "OK" if job["status"] == "ok" else "FAIL"
+            body = (job["stdout"] or job["stderr"] or "(no output)")[-900:]
+            telegram_bot.notify(
+                f"[{icon}] Job finished: {job['label']}\n"
+                f"status={job['status']} rc={rc} in {job['duration']}s\n\n{body}",
+                source_profile=job.get("profile", ""))
+        except Exception as e:
+            log.warning(f"[jobs] telegram notify failed: {e}")
+
+    # Optional narration: spend a fresh LLM turn so the result is reported in
+    # the assistant's own voice instead of raw output. Off by default (costs a
+    # turn). Skipped if the active profile changed since the job started.
+    if (job.get("notify") == "narrate"
+            and not job.get("pane", "").startswith("::unassigned-")
+            and job.get("profile", _ACTIVE_USER) == _ACTIVE_USER):
+        def _narrate():
+            try:
+                out = (job["stdout"] or "")[-3000:]
+                err = (job["stderr"] or "")[-1500:]
+                prompt = (
+                    "[AUTOMATED REPORT-BACK - a background job you started has finished. "
+                    "Report the outcome to the Captain in one short paragraph: what ran, "
+                    "whether it succeeded, and the one thing he needs to know or decide "
+                    "next. Do NOT re-run the job and do NOT start another one.]\n\n"
+                    f"Job: {job['label']}\n"
+                    f"Command: {job['command']}\n"
+                    f"Working dir: {job['cwd']}\n"
+                    f"Status: {job['status']} (exit code {rc}) after {job['duration']}s\n\n"
+                    f"STDOUT (tail):\n{out or '(empty)'}\n\n"
+                    f"STDERR (tail):\n{err or '(empty)'}"
+                )
+                # Recover the real pane_id from the stored history key
+                # (`path::pane_id`). Passing pane_id="" would key this turn to
+                # the bare path bucket instead: the narration would land in a
+                # different transcript than the report card, AND it would
+                # share a key with standing orders and other narrations in
+                # the same cwd, where _register_active_proc's preemption
+                # logic would have them kill each other.
+                _pane = job.get("pane", "") or ""
+                _ppath, _sep, _pid = _pane.partition("::")
+                text = _dispatch_with_provider(
+                    job.get("provider") or ACTIVE_PROVIDER, prompt,
+                    project_path=(_ppath if _sep else job.get("project_path", "")),
+                    pane_id=_pid)
+                _push_ui_event("job_narrated", {
+                    "id": jid, "label": job["label"], "status": job["status"],
+                    "pane": job.get("pane", ""), "text": text,
+                })
+            except Exception as e:
+                log.exception(f"[jobs] narrate failed for {jid}: {e}")
+        threading.Thread(target=_narrate, daemon=True).start()
+
+def _bg_watch(job: dict) -> None:
+    """One thread per job: wait for exit, then report. Never raises."""
+    awake = _keep_awake.acquire(f"background job: {job.get('label') or job.get('id', '?')}")
+    try:
+        proc = job["proc"]
+        timeout = job.get("timeout") or 0
+        if timeout:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                log.warning(f"[jobs] {job['id']} exceeded timeout {timeout}s - killing")
+                job["status"] = "timeout"
+                _kill_proc_tree(proc)
+                try: proc.wait(timeout=10)
+                except Exception: pass
+        else:
+            proc.wait()
+        job["exit_code"] = proc.poll()
+    except Exception as e:
+        log.exception(f"[jobs] watcher error on {job.get('id')}: {e}")
+        job["exit_code"] = -1
+        job["status"] = "failed"
+    finally:
+        for h in ("_out_fh", "_err_fh"):
+            try:
+                fh = job.pop(h, None)
+                if fh:
+                    fh.close()
+            except Exception:
+                pass
+        try:
+            _bg_finish(job)
+        except Exception as e:
+            log.exception(f"[jobs] finish handler failed: {e}")
+        _keep_awake.release(awake)
+        _bg_prune()
+
+def _bg_start(command: str, label: str = "", cwd: str = "",
+              shell: str = "", timeout: int = 0, notify: str = "raw",
+              notify_telegram: bool = False, pane: str = "",
+              provider: str = "") -> dict:
+    """Spawn a detached background job owned by the bridge. Returns the job."""
+    global _bg_job_seq
+    command = (command or "").strip()
+    if not command:
+        raise ValueError("command is required")
+    work_dir = (cwd or "").strip() or _active_cwd()
+    if not Path(work_dir).is_dir():
+        log.warning(f"[jobs] cwd not a directory, falling back: {work_dir!r}")
+        work_dir = str(Path.home())
+
+    with _bg_jobs_lock:
+        _bg_job_seq += 1
+        jid = f"job-{int(time.time())}-{_bg_job_seq}"
+    job_pane = pane or _infer_active_pane()
+    if job_pane == "::unassigned":
+        job_pane = f"::unassigned-{jid}"
+    BG_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = BG_JOBS_DIR / f"{jid}.out.log"
+    err_path = BG_JOBS_DIR / f"{jid}.err.log"
+    out_fh = open(out_path, "w", encoding="utf-8", errors="replace")
+    try:
+        err_fh = open(err_path, "w", encoding="utf-8", errors="replace")
+    except Exception:
+        try: out_fh.close()
+        except Exception: pass
+        raise
+
+    # Build argv. Default shell is PowerShell on Windows / sh elsewhere, but
+    # the caller can force one: shell='powershell' | 'cmd' | 'bash' | 'none'.
+    mode = (shell or "").strip().lower()
+    if mode == "none":
+        argv = command if isinstance(command, list) else command.split()
+    elif mode == "cmd":
+        argv = ["cmd", "/c", command]
+    elif mode == "bash":
+        argv = ["bash", "-lc", command]
+    elif mode == "powershell" or (not mode and os.name == "nt"):
+        argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    else:
+        argv = ["/bin/sh", "-c", command]
+
+    popen_kw = dict(stdout=out_fh, stderr=err_fh, stdin=subprocess.DEVNULL,
+                    cwd=work_dir, text=True)
+    if os.name == "nt":
+        # NOTE on why the job survives the end of a turn: it is NOT this flag.
+        # `taskkill /F /T` walks the parent-PID tree, which has nothing to do
+        # with Windows process groups. The guarantee comes from PARENTAGE:
+        # the spawn happens on a bridge thread, so the job's parent is the
+        # long-lived bridge. The provider CLI is a SIBLING child of the bridge,
+        # never an ancestor, so a /T aimed at it cannot reach this job. Do not
+        # "optimize" that parentage away. CREATE_NEW_PROCESS_GROUP only affects
+        # Ctrl-C/Ctrl-Break delivery and is kept as cheap insurance;
+        # CREATE_NO_WINDOW is what suppresses the console window.
+        flags = 0x00000200  # CREATE_NEW_PROCESS_GROUP
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kw["creationflags"] = flags
+    else:
+        popen_kw["start_new_session"] = True
+
+    try:
+        # Plain subprocess.Popen, NOT _OriginalPopen: that name is only bound
+        # under `if sys.platform == "win32"`, so using it here would raise
+        # NameError on macOS and Linux. On Windows the monkeypatched
+        # _SilentPopen only ORs in CREATE_NO_WINDOW, which is already set
+        # above, so this is behaviorally identical and portable.
+        proc = subprocess.Popen(argv, **popen_kw)
+    except Exception:
+        # Spawn failed (missing shell, bad argv). No watcher will ever run, so
+        # close the log handles here or they leak for the life of the bridge.
+        for fh in (out_fh, err_fh):
+            try: fh.close()
+            except Exception: pass
+        raise
+
+    job = {
+        "id":           jid,
+        "label":        (label or "").strip() or command[:60],
+        "command":      command,
+        "cwd":          work_dir,
+        "shell":        mode or ("powershell" if os.name == "nt" else "sh"),
+        "pid":          proc.pid,
+        "status":       "running",
+        "exit_code":    None,
+        "started_at":   time.time(),
+        "finished_at":  None,
+        "duration":     None,
+        "timeout":      int(timeout or 0),
+        "notify":       (notify or "raw").strip().lower(),
+        "notify_telegram": bool(notify_telegram),
+        "pane":         job_pane,
+        "profile":      _ACTIVE_USER,
+        "project_path": work_dir,
+        "provider":     provider or "",
+        "stdout_path":  str(out_path),
+        "stderr_path":  str(err_path),
+        "stdout":       "",
+        "stderr":       "",
+        "proc":         proc,
+        "_out_fh":      out_fh,
+        "_err_fh":      err_fh,
+    }
+    with _bg_jobs_lock:
+        _bg_jobs[jid] = job
+    t = threading.Thread(target=_bg_watch, args=(job,), daemon=True)
+    job["thread"] = t
+    try:
+        t.start()
+    except Exception:
+        # No watcher means this job would sit "running" forever: never
+        # finishing, never reporting, never closing its handles, and never
+        # prunable (prune skips running jobs). Tear it down completely rather
+        # than leave a ghost that silently holds resources.
+        log.exception(f"[jobs] watcher thread failed to start for {jid} - aborting job")
+        with _bg_jobs_lock:
+            _bg_jobs.pop(jid, None)
+        _kill_proc_tree(proc)
+        for fh in (out_fh, err_fh):
+            try: fh.close()
+            except Exception: pass
+        raise
+    log.info(f"[jobs] started {jid} pid={proc.pid} pane={job['pane']!r} - {job['label']!r}")
+    _push_ui_event("job_started", {
+        "id": jid, "label": job["label"], "command": command,
+        "cwd": work_dir, "pane": job["pane"],
+    })
+    _bg_save()
+    return job
+
+def _bg_cancel(job_id: str) -> str:
+    # Read-and-set the status atomically. _bg_finish does a read-then-write on
+    # the same field from the watcher thread, so doing this outside the lock
+    # leaves a window where a cancel is clobbered back to ok/failed.
+    with _bg_jobs_lock:
+        job = _bg_jobs.get(job_id)
+        if job is None:
+            return f"No job with id {job_id}."
+        if job.get("status") != "running":
+            return f"Job {job_id} already {job['status']}."
+        job["status"] = "cancelled"
+    _kill_proc_tree(job.get("proc"))
+    return f"Cancelled {job_id} ({job['label']})."
+
+def _bg_snapshot(job: dict) -> dict:
+    """Public view with a live tail for jobs still running."""
+    d = _bg_public(job)
+    if job.get("status") == "running":
+        d["stdout"]  = _bg_tail(job["stdout_path"], 1500)
+        d["stderr"]  = _bg_tail(job["stderr_path"], 800)
+        d["elapsed"] = round(time.time() - job.get("started_at", time.time()), 1)
+    return d
+
+def tool_start_background_job(inputs: dict) -> str:
+    if not isinstance(inputs, dict):
+        return "start_background_job requires a dict of fields."
+    try:
+        job = _bg_start(
+            command=inputs.get("command", ""),
+            label=inputs.get("label", ""),
+            cwd=inputs.get("cwd", ""),
+            shell=inputs.get("shell", ""),
+            timeout=int(inputs.get("timeout") or 0),
+            notify=inputs.get("notify", "raw"),
+            notify_telegram=bool(inputs.get("notify_telegram")),
+            pane=inputs.get("pane", ""),
+            provider=inputs.get("provider", ""),
+        )
+    except Exception as e:
+        log.exception("[jobs] start failed")
+        return f"Failed to start background job: {e}"
+    return (f"Started background job {job['id']} (pid {job['pid']}): {job['label']}\n"
+            f"The BRIDGE owns this process, so it survives the end of this turn. "
+            f"The Captain gets an automatic report in chat the moment it finishes. "
+            f"Do NOT poll it and do NOT stall this turn waiting for it - end your "
+            f"turn normally and tell the Captain he will be notified.\n"
+            f"Live log: {job['stdout_path']}")
+
+def tool_check_background_jobs(inputs: dict) -> str:
+    inputs = inputs if isinstance(inputs, dict) else {}
+    jid = (inputs.get("job_id") or "").strip()
+    with _bg_jobs_lock:
+        jobs = list(_bg_jobs.values())
+    if jid:
+        job = next((j for j in jobs if j["id"] == jid), None)
+        if job is None:
+            return f"No job with id {jid}."
+        return json.dumps(_bg_snapshot(job), indent=2, default=str)
+    if not jobs:
+        return "No background jobs on record."
+    lines = []
+    for j in sorted(jobs, key=lambda x: x.get("started_at") or 0, reverse=True)[:15]:
+        when = time.strftime("%H:%M:%S", time.localtime(j.get("started_at") or 0))
+        dur = j.get("duration")
+        tail = (f"{dur}s" if dur is not None
+                else f"{round(time.time() - (j.get('started_at') or time.time()))}s elapsed")
+        lines.append(f"{j['id']}  [{j['status']}]  {when}  {tail}  - {j['label']}")
+    return "\n".join(lines)
+
+
+def _bg_load() -> None:
+    """Restore the job registry at startup.
+
+    A UI event only lives in a short in-memory queue that the browser drains
+    every 1.5s. If the tab was closed (or the bridge restarted) when a job
+    finished, that report would vanish and the Captain would never be told,
+    the exact failure this whole feature exists to prevent. So every
+    finished job is persisted with an `announced` flag and replayed on the
+    next page load via GET /jobs/pending.
+
+    Any job still marked `running` in the file cannot be re-attached to
+    (its watcher thread died with the old process), so it is recorded as
+    `orphaned` rather than left looking alive forever."""
+    global _bg_job_seq
+    try:
+        if not BG_JOBS_FILE.exists():
+            return
+        saved = json.loads(BG_JOBS_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        log.warning(f"[jobs] could not load registry: {e}")
+        return
+    if not isinstance(saved, list):
+        return
+    restored = orphaned = 0
+    with _bg_jobs_lock:
+        for j in saved:
+            if not isinstance(j, dict) or not j.get("id"):
+                continue
+            if j.get("status") == "running":
+                j["status"] = "orphaned"
+                j["finished_at"] = j.get("finished_at") or time.time()
+                # Surface it once so an interrupted job is not silently lost.
+                j["announced"] = False
+                orphaned += 1
+            j.pop("proc", None)
+            j.pop("thread", None)
+            _bg_jobs[j["id"]] = j
+            restored += 1
+            # Restore the sequence counter. Job ids are job-<epoch>-<seq>; if
+            # seq restarted at 0, a job started in the same wall-clock second
+            # as one from before the restart would reuse its id and truncate
+            # its log files (they are opened "w").
+            try:
+                seq = int(str(j["id"]).rsplit("-", 1)[-1])
+                if seq > _bg_job_seq:
+                    _bg_job_seq = seq
+            except (ValueError, IndexError):
+                pass
+    if restored:
+        log.info(f"[jobs] restored {restored} job record(s), {orphaned} orphaned "
+                 f"by restart, seq resumed at {_bg_job_seq}")
+    if orphaned:
+        _bg_save()
+    _bg_prune()
+
+
+def _bg_ack(job_id: str) -> bool:
+    """Mark a job's report as delivered.
+
+    Reports reach the Captain by two independent channels: the live
+    `job_finished` UI event, and the /jobs/pending replay for when the tab
+    was closed. Without an ack, a job shown live would still be sitting
+    un-announced in the registry and would be reported a SECOND time on the
+    next page load. The dashboard calls this as soon as it renders a
+    report, which closes that gap."""
+    with _bg_jobs_lock:
+        job = _bg_jobs.get(job_id)
+        if job is None or job.get("announced"):
+            return False
+        job["announced"] = True
+    _bg_save()
+    return True
+
+
+def _bg_pending_reports() -> list:
+    """Return undelivered reports without consuming them.
+
+    A different dashboard tab may fetch first or the originating pane may
+    be closed. Only an explicit acknowledgement marks a report delivered.
+    """
+    out = []
+    with _bg_jobs_lock:
+        jobs = sorted(_bg_jobs.values(), key=lambda x: x.get("finished_at") or 0)
+        for j in jobs:
+            if j.get("status") == "running":
+                continue
+            if j.get("announced"):
+                continue
+            out.append({
+                "id":        j["id"],
+                "label":     j.get("label", j["id"]),
+                "status":    j.get("status"),
+                "exit_code": j.get("exit_code"),
+                "duration":  j.get("duration"),
+                "command":   j.get("command", ""),
+                "cwd":       j.get("cwd", ""),
+                "pane":      j.get("pane", ""),
+                "stdout":    (j.get("stdout") or "")[-2000:],
+                "stderr":    (j.get("stderr") or "")[-1200:],
+                "log_path":  j.get("stdout_path", ""),
+                "replayed":  True,
+            })
+    return out
+
+
 def _handle_spawn_workspaces_marker(payload):
     workspaces = payload.get("workspaces") if isinstance(payload, dict) else None
     if isinstance(workspaces, list) and workspaces:
@@ -6940,14 +7957,64 @@ def tool_remember(note: str, category: str = "General") -> str:
         return f"Memory write error: {e}"
 
 
-def tool_recall_memory() -> str:
+_RECALL_COMPACT_CHARS = 3500   # a small model's budget for one memory lookup
+
+
+def tool_recall_memory(query: str = "", compact: bool = False) -> str:
+    """The persistent memory file. With no query it returns everything; with a
+    query only the sections that mention it. compact=True is for small local
+    models: the whole file can swamp their context window, so they get only the
+    matching sections, and no query at all returns a pointer back to the
+    briefing they already hold."""
     try:
-        if COMPUTER_MEMORY_FILE.exists():
-            content = COMPUTER_MEMORY_FILE.read_text(encoding="utf-8", errors="replace").strip()
-            return content if content else "No memories saved yet."
-        return "No memories saved yet."
+        if not COMPUTER_MEMORY_FILE.exists():
+            return "No memories saved yet."
+        content = COMPUTER_MEMORY_FILE.read_text(encoding="utf-8", errors="replace").strip()
     except Exception as e:
         return f"Memory read error: {e}"
+    if not content:
+        return "No memories saved yet."
+    query = (query or "").strip()
+    if not compact and not query:
+        return content
+    if not query:
+        return ("Your condensed memory briefing is already in your instructions; read it there. "
+                "To look up one topic in the full memory file, call recall_memory again with a "
+                "short query, for example query='projects' or query='preferences'.")
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2] or [query.lower()]
+    chunks, cur = [], []
+    for line in content.splitlines():
+        if line.startswith(("## ", "### ")) and cur:
+            chunks.append("\n".join(cur).strip())
+            cur = []
+        cur.append(line)
+    if cur:
+        chunks.append("\n".join(cur).strip())
+    phrase = query.lower()
+    scored = []
+    for i, ch in enumerate(chunks):
+        low = ch.lower()
+        head = low.split("\n", 1)[0]
+        score = sum(low.count(w) + 3 * head.count(w) for w in words)
+        # The whole phrase beats scattered words ("captain" is everywhere).
+        score += 50 * head.count(phrase) + 10 * low.count(phrase)
+        if score:
+            scored.append((score, i, ch))
+    if not scored:
+        return f"No memory section mentions {query!r}. Answer from your briefing or say you do not know."
+    budget = _RECALL_COMPACT_CHARS if compact else 12000
+    picked, used = [], 0
+    for score, i, ch in sorted(scored, key=lambda t: (-t[0], t[1])):
+        if not picked and len(ch) > budget:          # the best match always shows
+            ch = ch[:budget].rstrip() + "\n[section cut short]"
+        if used + len(ch) > budget:
+            continue                                  # a smaller match may still fit
+        picked.append((i, ch))
+        used += len(ch)
+    picked.sort()
+    more = len(scored) - len(picked)
+    tail = f"\n\n[{more} more matching section(s) not shown; narrow the query]" if more > 0 else ""
+    return "\n\n".join(ch for _, ch in picked) + tail
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -7842,18 +8909,34 @@ def _is_resume_query(message: str) -> bool:
     return False
 
 
+def _local_stamp(ts: str) -> str:
+    """UTC ISO -> short local-time label like 'Nov 18 4:59 PM'."""
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%b %d %I:%M %p").replace(" 0", " ")
+    except Exception:
+        return ""
+
+
 def _pane_resume_digest(max_folders: int = 12, snippet_chars: int = 220,
                         exclude_user_text: str = "") -> str:
-    """Read the permanent archive, group turns by PROJECT FOLDER, and return a
-    'last activity' digest ordered most-recent-first. Folder-level (not raw pane
-    key) because each browser session mints fresh pane ids — grouping by key would
-    splinter one folder across dozens of sessions. Returns '' if nothing archived.
-    Best-effort — any failure returns ''.
+    """Read the permanent archive and return a 'where each thread left off'
+    digest ordered most-recent-first. Best-effort; any failure returns ''.
 
-    exclude_user_text: the message that triggered the resume (already archived by
-    injection time). When a folder's most-recent user turn equals it, that echo is
-    dropped so the Captain's own 'what were we working on' question is not read
-    back to him."""
+    Turns are paired PER PANE (one user message plus the reply that followed),
+    then grouped by project folder. A folder shows its most recent thread plus
+    up to two other windows that were active within a day of it, because the
+    Captain often runs several panes in one folder and the newest one alone
+    hides the rest.
+
+    Skipped: the message that triggered this digest, and earlier resume
+    exchanges (a reply tagged kind=resume_digest, or a short resume-shaped
+    question), which would otherwise mask the real work in that pane.
+
+    A user message with no reply is shown as unanswered: the turn is still
+    running in another pane, or it was lost before the turn journal existed.
+    A reply tagged turn_state=interrupted is shown as interrupted, with the
+    progress it made."""
     try:
         if not CONVERSATION_ARCHIVE_FILE.exists():
             return ""
@@ -7868,8 +8951,19 @@ def _pane_resume_digest(max_folders: int = 12, snippet_chars: int = 220,
         if back < size and lines:
             lines = lines[1:]  # drop the partial first line from a mid-file seek
 
-        trigger = " ".join((exclude_user_text or "").split()).strip().lower()
-        per_folder: dict = {}  # folder_path -> {"ts","user","asst"}
+        trigger = _norm_turn_text(exclude_user_text).lower()
+        # pane_key -> {"folder", "cur": open pair or None, "last": last good pair}
+        panes: dict = {}
+
+        def _close(st: dict) -> None:
+            pair = st["cur"]
+            st["cur"] = None
+            if not pair or pair["skip"]:
+                return
+            if not (pair["user"] or pair["asst"]):
+                return
+            st["last"] = pair
+
         for ln in lines:
             ln = ln.strip()
             if not ln:
@@ -7879,54 +8973,129 @@ def _pane_resume_digest(max_folders: int = 12, snippet_chars: int = 220,
             except Exception:
                 continue
             pane = rec.get("pane", "(main)") or "(main)"
-            # Collapse the per-session pane id; keep just the folder path.
-            folder = pane.split("::", 1)[0].strip().lower()
-            if pane == "(main)":
-                folder = ""
             role = rec.get("role", "?")
             ts = rec.get("ts", "") or ""
             content = (rec.get("content") or "").strip()
             if not content:
                 continue
-            slot = per_folder.setdefault(folder, {"ts": "", "user": "", "asst": ""})
-            if ts >= slot["ts"]:
-                slot["ts"] = ts
-            # File is oldest→newest, so the last write per role wins (most recent).
+            st = panes.get(pane)
+            if st is None:
+                folder = "" if pane == "(main)" else pane.split("::", 1)[0].strip().lower()
+                st = panes[pane] = {"folder": folder, "cur": None, "last": None}
             if role == "user":
-                # Skip the triggering question so it is not echoed back.
-                if trigger and " ".join(content.split()).strip().lower() == trigger:
+                _close(st)
+                norm = _norm_turn_text(content).lower()
+                if trigger and norm == trigger:
+                    # This very question; its reply (if any) is skipped too.
+                    st["cur"] = {"user": "", "asst": "", "ts": ts, "skip": True,
+                                 "interrupted": False}
                     continue
-                slot["user"] = content
+                is_resume_ask = len(norm) <= 80 and _is_resume_query(norm)
+                st["cur"] = {"user": content, "asst": "", "ts": ts,
+                             "skip": is_resume_ask, "interrupted": False}
             elif role == "assistant":
-                slot["asst"] = content
+                pair = st["cur"]
+                if pair is None:
+                    pair = st["cur"] = {"user": "", "asst": "", "ts": ts,
+                                        "skip": False, "interrupted": False}
+                if rec.get("kind") == "resume_digest":
+                    pair["skip"] = True
+                pair["asst"] = content
+                pair["ts"] = max(pair["ts"], ts)
+                pair["interrupted"] = rec.get("turn_state") == "interrupted"
+        for st in panes.values():
+            _close(st)
 
-        if not per_folder:
+        # Group panes by folder, newest pane first.
+        by_folder: dict = {}
+        for pane, st in panes.items():
+            if st["last"]:
+                by_folder.setdefault(st["folder"], []).append((pane, st["last"]))
+        if not by_folder:
             return ""
+        for lst in by_folder.values():
+            lst.sort(key=lambda pp: pp[1]["ts"], reverse=True)
+        ordered = sorted(by_folder.items(), key=lambda kv: kv[1][0][1]["ts"], reverse=True)
 
-        def _clip(s: str) -> str:
-            s = " ".join((s or "").split())
-            return s[: snippet_chars - 1] + "…" if len(s) > snippet_chars else s
+        def _readable(s: str) -> str:
+            """Render an ask_options marker as the question it asked, and drop
+            other dashboard markers, so the reply ending reads as prose."""
+            def _ask(m):
+                try:
+                    o = json.loads(m.group(1))
+                    opts = " / ".join(str(x) for x in (o.get("options") or [])[:6])
+                    return f' [asked the Captain: "{o.get("question", "")}" options: {opts}]'
+                except Exception:
+                    return " [asked the Captain a question]"
+            s = re.sub(r"<<ask_options>>(.*?)<</ask_options>>", _ask, s or "", flags=re.S)
+            return re.sub(r"<<(\w+)>>.*?<</\1>>", " ", s, flags=re.S)
 
-        ordered = sorted(per_folder.items(), key=lambda kv: kv[1]["ts"], reverse=True)
+        def _clip(s: str, n: int = snippet_chars) -> str:
+            s = _norm_turn_text(s)
+            if s.startswith("[AUTOMATED REPORT-BACK"):
+                return "(automated report-back from a background job he started)"
+            return s[: n - 1] + "…" if len(s) > n else s
+
+        def _clip_reply(s: str) -> str:
+            """Opening plus ending: the ending says where the work stands."""
+            s = _norm_turn_text(_readable(s))
+            if len(s) <= snippet_chars + 120:
+                return s
+            return s[:100].rstrip() + " … " + s[-snippet_chars:].lstrip()
+
+        def _window(pane: str) -> str:
+            sid = pane.split("::", 1)[1] if "::" in pane else ""
+            return sid.rsplit("-", 1)[-1] if "-" in sid else ""
+
+        def _within_days(a: str, b: str, days: float) -> bool:
+            try:
+                ta = datetime.datetime.fromisoformat(a.replace("Z", "+00:00"))
+                tb = datetime.datetime.fromisoformat(b.replace("Z", "+00:00"))
+                return abs((ta - tb).total_seconds()) <= days * 86400
+            except Exception:
+                return False
+
         rows = []
-        for folder, slot in ordered[:max_folders]:
-            if not (slot["user"] or slot["asst"]):
-                continue
+        overall_newest = ordered[0][1][0][1]["ts"]
+        for folder, lst in ordered[:max_folders]:
             label = _pane_label_from_key(folder)
-            parts = []
-            if slot["user"]:
-                parts.append(f'Captain asked: "{_clip(slot["user"])}"')
-            if slot["asst"]:
-                parts.append(f'you replied: "{_clip(slot["asst"])}"')
-            rows.append(f"  • {label} — {' → '.join(parts)}")
+            newest_ts = lst[0][1]["ts"]
+            # Sibling windows only for folders active in the last few days, so
+            # the digest stays short; older folders get their newest thread.
+            recent = _within_days(newest_ts, overall_newest, 3)
+            shown = [lst[0]] + ([pp for pp in lst[1:3] if _within_days(pp[1]["ts"], newest_ts, 1)]
+                                if recent else [])
+            for i, (pane, pair) in enumerate(shown):
+                tag_bits = []
+                win = _window(pane)
+                if len(shown) > 1 and win:
+                    tag_bits.append(f"window {win}")
+                stamp = _local_stamp(pair["ts"])
+                if stamp:
+                    tag_bits.append(stamp)
+                head = label if i == 0 else f"{label} (another window)"
+                if tag_bits:
+                    head += f" [{', '.join(tag_bits)}]"
+                parts = []
+                if pair["user"]:
+                    parts.append(f'Captain asked: "{_clip(pair["user"])}"')
+                if pair["interrupted"]:
+                    parts.append(f'reply was INTERRUPTED before finishing: "{_clip_reply(pair["asst"])}"')
+                elif pair["asst"]:
+                    parts.append(f'you replied: "{_clip_reply(pair["asst"])}"')
+                else:
+                    parts.append("NO reply recorded (still running in that pane, or cut off by a restart)")
+                rows.append(f"  • {head}: {' → '.join(parts)}")
         if not rows:
             return ""
         return (
-            "[session resume — where each chat pane left off]\n"
+            "[session resume: where each chat pane left off]\n"
             "The Captain is asking what was being worked on previously. Below is the "
             "LAST activity in each project folder across ALL chat panes, most recent "
-            "first. Summarize this for him in your own words — which folder, what the "
-            "task was, where it stands. Do not dump it verbatim. Call "
+            "first (times are in the Captain's local time). Lead with the single most "
+            "recent thread and say exactly where it stopped; call out anything "
+            "interrupted or unanswered, since that is usually the unfinished work. "
+            "Then summarize the rest in your own words. Do not dump it verbatim. Call "
             "search_history(scope='all') for deeper detail on any thread.\n"
             + "\n".join(rows)
         )
@@ -7937,10 +9106,15 @@ def _pane_resume_digest(max_folders: int = 12, snippet_chars: int = 220,
 
 def resume_digest_hint(message: str) -> str:
     """Return the per-folder resume digest ONLY when the message is a resume-type
-    ask; '' otherwise. Safe to call on every turn at each prompt-assembly site."""
+    ask; '' otherwise. Safe to call on every turn at each prompt-assembly site.
+    Flags the turn so its reply is archived as kind=resume_digest and skipped
+    by the next digest."""
     if not _is_resume_query(message):
         return ""
-    return _pane_resume_digest(exclude_user_text=message)
+    digest = _pane_resume_digest(exclude_user_text=message)
+    if digest:
+        _history_state.resume_fired = True
+    return digest
 
 
 def tool_session_resume() -> str:
@@ -8163,7 +9337,7 @@ TOOL_HANDLERS = {
     "list_directory": lambda inp: tool_list_directory(inp.get("path", "")),
     "terminal":       lambda inp: tool_terminal(inp["command"]),
     "remember":        lambda inp: tool_remember(inp["note"], inp.get("category", "General")),
-    "recall_memory":   lambda inp: tool_recall_memory(),
+    "recall_memory":   lambda inp: tool_recall_memory(str((inp or {}).get("query") or "")),
     "execute_python":  lambda inp: tool_execute_python(inp["code"], inp.get("timeout", 30)),
     "read_clipboard":  lambda inp: tool_read_clipboard(),
     "write_clipboard": lambda inp: tool_write_clipboard(inp["text"]),
@@ -8171,7 +9345,9 @@ TOOL_HANDLERS = {
     "load_skill":      lambda inp: tool_load_skill(inp["skill_name"]),
     "search_history":  lambda inp: tool_search_history(inp["query"], inp.get("k", 5), inp.get("scope", "current"), inp.get("sources")),
     "session_resume":  lambda inp: tool_session_resume(),
-    "youtube_upload_video":   lambda inp: tool_youtube_upload_video(inp),
+    "start_background_job":  lambda inp: tool_start_background_job(inp),
+    "check_background_jobs": lambda inp: tool_check_background_jobs(inp),
+    "youtube_upload_video":  lambda inp: tool_youtube_upload_video(inp),
     "youtube_update_video":   lambda inp: tool_youtube_update_video(inp),
     "youtube_set_thumbnail":  lambda inp: tool_youtube_set_thumbnail(inp),
     # ── Pinterest ──
@@ -8755,7 +9931,7 @@ _READ_ONLY_TOOLS = frozenset({
     # bridge tools (local models)
     "web_search", "web_extract", "read_file", "list_directory", "recall_memory",
     "read_clipboard", "take_screenshot", "load_skill", "search_history", "session_resume",
-    "pinterest_list_boards", "desktop_cursor_position", "desktop_screen_size",
+    "check_background_jobs", "pinterest_list_boards", "desktop_cursor_position", "desktop_screen_size",
     "mail_inboxes", "mail_unread", "mail_search", "mail_read",
     "calendar_list_calendars", "calendar_list_events", "calendar_free_busy",
 })
@@ -10788,13 +11964,21 @@ def ask_grok_cli_stream(message: str, project_path: str, send_sse) -> None:
     send_sse('done', '')
 
 
-def _tools_for_ollama() -> list:
+def _tools_for_ollama(core_only: bool = False) -> list:
     """
     Convert our Anthropic-shaped TOOLS list into Ollama's function-calling format.
     Difference: 'input_schema' → 'parameters', wrapped in {type: function, function: {...}}.
+
+    core_only=True returns just OLLAMA_CORE_TOOLS. Handing a small local model
+    every tool schema costs thousands of prompt tokens and measurably degrades
+    tool choice: it picks a plausible neighbour because the list is longer than
+    it can hold in attention. Execution is unaffected: the dispatcher still
+    resolves every tool by name.
     """
     out = []
     for t in TOOLS:
+        if core_only and t["name"] not in OLLAMA_CORE_TOOLS:
+            continue
         out.append({
             "type": "function",
             "function": {
@@ -10880,14 +12064,1016 @@ def _extract_tool_calls_from_text(text: str, valid_tool_names: set) -> tuple[lis
     return found, cleaned
 
 
+# -- Local-model hardening ---------------------------------------------------
+# A small local model used to be handed the SAME system prompt and the SAME 40
+# tool schemas as a cloud model: roughly 15,000 tokens of soul plus 6,000 of
+# schemas, with no context budget. Measured on a 9B model with a 32K window,
+# that left about 6,500 tokens for the conversation AND every tool result, so
+# the context guard pruned the model's own tool results mid-turn, erased its
+# record of what it had already tried, and it reissued the same call every
+# round until the round limit (16 rounds, 371,036 prompt tokens, no text).
+#
+# Local providers therefore get a DIET: a compact soul, the core tool set only,
+# a context window read from the model itself, and loop guards that live in
+# Python state where pruning cannot erase them. Nothing here touches the
+# Claude, Codex, Gemini or Grok runners.
+
+OLLAMA_CORE_TOOLS = {
+    # Filesystem and execution. The irreducible core.
+    "read_file", "write_file", "list_directory", "terminal", "execute_python",
+    # Knowledge in and out.
+    "web_search", "web_extract", "search_history", "recall_memory", "remember",
+    # Capability growth and eyes.
+    "load_skill", "take_screenshot",
+    # Read-only assistant essentials. Kept because voice mode also runs through
+    # this runner, and "what is on my calendar" and "any new mail" are the two
+    # questions most likely to be asked of a local model.
+    "calendar_list_events", "mail_unread",
+}
+# Last resort when even the smallest soul plus the core tools will not leave
+# room for a conversation in a tiny context window.
+_OLLAMA_MIN_TOOLS = ("read_file", "list_directory", "web_search", "terminal", "recall_memory")
+
+# Memory sections a small model must carry verbatim when there is no hand-kept
+# briefing. Everything else in COMPUTER_MEMORY.md is reference detail it can
+# look up with recall_memory.
+_LOCAL_MEMORY_KEEP = (
+    "hard ", "standing rule", "captain identity", "how the captain likes",
+    "workflow preference", "decisions",
+)
+_LOCAL_MEMORY_CHARS = 6500
+
+_LOCAL_WORKING_RULES = """## Working rules for this local model
+
+You run on a small local model with a limited context window. These rules exist
+because that window is tight, and because a confidently wrong answer costs the
+Captain far more than a slow one.
+
+1. NEVER invent a fact about this system. You have read_file, terminal and
+   search_history. If the Captain asks how something works, what a limit is,
+   where a file lives, or why something broke: READ THE SOURCE OR THE LOG AND
+   QUOTE IT. If you have not read it this turn, you do not know it. Say "I have
+   not checked that yet", then go check. Fabricating a plausible-sounding
+   detail is the worst failure mode you have.
+2. One tool call at a time, and READ THE RESULT before the next. If a tool
+   errors or returns nothing, do NOT reissue the same call with reworded
+   arguments. Change approach, or tell the Captain it failed and why.
+3. You get a limited number of tool rounds per turn. Plan the shortest path to
+   the answer instead of exploring.
+4. Keep tool output small. Read specific line ranges, grep instead of dumping
+   whole files, and never pour a large file into the conversation.
+5. Once you have the answer, STOP calling tools and write it.
+6. Your tool set here is reduced to filesystem, shell, python, web, memory, and
+   read-only calendar and mail. Publishing, desktop control, window spawning
+   and the crew officers are NOT loaded on a local model, so do not offer to
+   summon an officer. If the Captain wants those, tell them plainly to switch
+   the model picker to a Claude or ChatGPT model.
+7. If web_search reports a failure, or its results are about something other
+   than the question, do not search again and do not fill in from memory. Tell
+   the Captain search is not giving usable results, then share only what you
+   know for certain, labeled as unverified.
+8. Call tools only through the tool mechanism. Never write tool-call markup
+   (such as <function=...>, <parameter=...> or <tool_call>) in your reply.
+"""
+
+# The smallest identity that still behaves: used when the context window is too
+# small for the full soul and briefing.
+_LOCAL_MIN_IDENTITY = """# DATA, Main Computer
+
+You are Data, the main computer of the Dashboard for Agentic Thought and
+Action. You are neutral, precise and plain-spoken: no theatrics, no filler
+openers. Address the user as "Captain" once per reply. Use your tools to read
+real files and run real commands instead of answering from memory."""
+
+# A hand-kept briefing that replaces the digest below on local turns. It lives
+# next to each Captain's COMPUTER_MEMORY.md, so a profile switch picks up the
+# right one. Kept by hand because a heading filter cannot tell which facts a
+# small model needs. A fresh install seeds it from the template shipped beside
+# COMPUTER_MEMORY.md (see _seed_local_briefing).
+_LOCAL_MEMORY_NAME = "COMPUTER_MEMORY_LOCAL.md"
+_LOCAL_MEMORY_MAX_CHARS = 9000      # hard cap; the briefing is meant to stay near 5,000
+_LOCAL_SOUL_CHARS = 6000            # cap on the shared soul text a local model carries
+
+
+def _local_memory_file() -> Path:
+    return COMPUTER_MEMORY_FILE.with_name(_LOCAL_MEMORY_NAME)
+
+
+def _local_memory_text() -> tuple:
+    """(text, source) for a local model's prompt: the active Captain's local
+    briefing when there is one ("local"), else the heading digest ("digest")."""
+    f = _local_memory_file()
+    try:
+        if f.is_file():
+            txt = f.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                if len(txt) > _LOCAL_MEMORY_MAX_CHARS:
+                    log.warning(f"[OLLAMA] {f.name} is {len(txt)} chars; using the first "
+                                f"{_LOCAL_MEMORY_MAX_CHARS}. Trim it.")
+                    txt = txt[:_LOCAL_MEMORY_MAX_CHARS].rstrip() + "\n[local briefing truncated]"
+                return txt, "local"
+    except Exception as e:
+        log.warning(f"[OLLAMA] could not read {f}: {e}")
+    return _local_memory_digest(), "digest"
+
+
+def _seed_local_briefing() -> list:
+    """Give the active Captain and every registered one a local briefing: copy
+    the template shipped beside COMPUTER_MEMORY.md into users/<id>/ when that
+    Captain has none. Never overwrites. Returns the ids that were seeded, and
+    never raises, so it can never block boot."""
+    seeded = []
+    template = PROJECT_DIR / _LOCAL_MEMORY_NAME
+    try:
+        if not template.is_file():
+            return seeded
+        uids = [_ACTIVE_USER] + [u for u in _USERS if u != _ACTIVE_USER]
+        for uid in uids:
+            try:
+                dst = _ensure_user_dir(uid) / _LOCAL_MEMORY_NAME
+                if dst.exists():
+                    continue
+                _shutil.copyfile(str(template), str(dst))
+                seeded.append(uid)
+            except Exception as e:
+                log.warning(f"[OLLAMA] could not seed the local briefing for {uid}: {e}")
+    except Exception as e:
+        log.warning(f"[OLLAMA] local briefing seed skipped: {e}")
+    return seeded
+
+
+def _local_model_status() -> str:
+    """One line on which cloud models can answer right now, so a local model
+    answers "why can't I use Claude" from the failover state, not a guess."""
+    try:
+        snap = _failover.snapshot()
+    except Exception:
+        return ""
+    parts = []
+    fams = [("claude", "Claude"), ("codex", "ChatGPT"), ("gemini", "Gemini"), ("grok", "Grok")]
+    if _openrouter_key():
+        fams.append(("openrouter", "OpenRouter free models"))
+    for fam, label in fams:
+        try:
+            until = _failover.limited_until(fam)
+        except Exception:
+            until = None
+        meter = snap.get(fam) if isinstance(snap.get(fam), dict) else {}
+        if until:
+            when = _failover._fmt_time(until)
+            parts.append(f"{label} is at its usage limit{' until ' + when if when else ''}")
+        elif fam == "openrouter" and _openrouter_hold():
+            parts.append(f"{label}: {_openrouter_hold()}")
+        elif meter.get("blocked_reason"):
+            parts.append(f"{label}: {meter['blocked_reason']}")
+        else:
+            parts.append(f"{label} has no known limit")
+    return "Model status right now: " + "; ".join(parts) + "."
+
+
+def _local_memory_digest() -> str:
+    """
+    Compact COMPUTER_MEMORY.md for a small local model: keep the behavioral
+    rules it must never break, drop the reference sections it can look up with
+    recall_memory.
+    """
+    try:
+        if not COMPUTER_MEMORY_FILE.exists():
+            return ""
+        raw = COMPUTER_MEMORY_FILE.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+
+    chunks, current = [], []
+    for line in raw.splitlines():
+        if line.startswith("### ") or line.startswith("## "):
+            if current:
+                chunks.append("\n".join(current))
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        chunks.append("\n".join(current))
+
+    kept, used = [], 0
+    for ch in chunks:
+        lines = ch.splitlines()
+        if not lines:
+            continue
+        head = lines[0].lower()
+        if not any(k in head for k in _LOCAL_MEMORY_KEEP):
+            continue
+        if used + len(ch) > _LOCAL_MEMORY_CHARS:
+            break
+        kept.append(ch.strip())
+        used += len(ch)
+    return "\n\n".join(kept)
+
+
+def _local_soul_core() -> str:
+    """The identity text for a local turn: the active crew officer's persona
+    when one drives the main channel, else the installed soul (capped), else
+    the built-in neutral identity."""
+    crew = (MAIN_CHAT_CREW or "data").lower()
+    if crew != "data":
+        spec = CREW_VOICES.get(crew)
+        persona = spec.get("persona") if spec else None
+        if persona:
+            return persona.strip() + _CREW_WORK_RULES
+    sp = HERMES_DIR / "SOUL.md"
+    try:
+        core = sp.read_text(encoding="utf-8", errors="replace").strip() if sp.exists() else ""
+    except Exception:
+        core = ""
+    if not core:
+        return _COMPUTER_IDENTITY.strip()
+    if len(core) > _LOCAL_SOUL_CHARS:
+        core = core[:_LOCAL_SOUL_CHARS].rsplit("\n", 1)[0].rstrip() + "\n[soul shortened for a local model]"
+    return core
+
+
+def _load_soul_local(level: int = 0) -> str:
+    """
+    Compact system prompt for local Ollama models (3B to 9B class).
+    Identity, hard rules, runtime truth, and small-model working discipline.
+
+    level 0: identity, local briefing, model status, runtime, working rules.
+    level 1: the same with the identity and briefing cut short.
+    level 2: a minimal identity plus runtime and working rules only. Used when
+             the context window is too small for anything more.
+
+    Deliberately omits the skills manifest, the skill-install runbook, the
+    source-file index, and the dashboard marker documentation for tools a local
+    model is not given. Those cost thousands of tokens and a small model cannot
+    reliably act on any of them.
+    """
+    captain = _active_captain_block()
+    _pid    = _current_provider_id()
+    _cfg    = PROVIDERS.get(_pid, {})
+    _model  = _cfg.get("model", MODEL)
+    _label  = _cfg.get("label", _pid)
+
+    if level >= 2:
+        crew = (MAIN_CHAT_CREW or "data").lower()
+        spec = CREW_VOICES.get(crew) if crew != "data" else None
+        persona = (spec or {}).get("persona")
+        core = (persona.strip() if persona else _LOCAL_MIN_IDENTITY)
+    else:
+        core = _local_soul_core()
+        if level == 1 and len(core) > 2500:
+            core = core[:2500].rsplit("\n", 1)[0].rstrip()
+
+    parts = [captain + core.strip()]
+
+    status = ""
+    if level < 2:
+        mem, src = _local_memory_text()
+        if mem:
+            if level == 1 and len(mem) > 2500:
+                mem = mem[:2500].rsplit("\n", 1)[0].rstrip() + "\n[briefing shortened]"
+            head = ("## Your Persistent Memory (local briefing)" if src == "local"
+                    else "## Your Persistent Memory (non-negotiable rules)")
+            parts.append(head + "\n\n" + mem)
+        status = _local_model_status()
+
+    runtime = (
+        f"## Runtime Configuration\n"
+        f"You are running on the model `{_model}` (provider: {_label}), served locally by "
+        f"Ollama. The bridge is on localhost:{PORT}. If the Captain asks what model you are, "
+        f"answer `{_model}` verbatim. Ignore any older answer in the history naming a different "
+        f"model. You are NOT Claude and NOT GPT unless that word literally appears in the model "
+        f"name above. The dashboard can also answer with other models when they are connected; "
+        f"Auto mode or the model picker chooses for each turn, and this turn it is you."
+        f"{chr(10) * 2 + status if status else ''}"
+    )
+    if level < 2:
+        runtime += (
+            f"\n\nYour persistent memory above is a condensed briefing written for you. Do not "
+            f"read the full memory file whole: it is long and will crowd out the conversation. "
+            f"For one specific fact, call recall_memory with a short query.\n\n"
+            f"Detail this prompt does not carry lives on disk. Read it rather than guessing:\n"
+            f"- Your own source code: {Path(__file__).resolve()}\n"
+            f"- Full persistent memory: {COMPUTER_MEMORY_FILE}\n"
+            f"- Bridge log: {LOG_FILE}"
+        )
+    parts.append(runtime)
+    parts.append(_LOCAL_WORKING_RULES)
+    # Small models copy the punctuation they are shown, so the shared soul's
+    # em dashes become colons here.
+    return re.sub(r"[ \t]*" + chr(0x2014) + r"[ \t]*", ": ", "\n\n".join(parts))
+
+
+# ── Prompt-mode tool calling ────────────────────────────────────────────────
+# Ollama attaches a model-scoped Go parser to models whose template declares
+# tool support. That parser reads the model's tool calls as strict XML, and a
+# small model that emits the Anthropic-ish shape
+#
+#     <function=read_file><parameter=path>...</parameter></function>
+#
+# instead of <tool_call>{json}</tool_call> makes it fail with
+#     "XML syntax error on line 5: element <function> closed by </parameter>"
+# which kills the ENTIRE turn (an HTTP 500 before the stream, or an in-stream
+# error object once the first chunk has flushed). Re-rolling only re-rolls the
+# dice; the fault is structural.
+#
+# Two defences live here:
+#   1. A model with NO 'tools' capability has no such parser, and stock models
+#      of that kind used to fail outright. For those this module takes over:
+#      it injects the tool schemas into the system prompt, sends no `tools`
+#      key, and reads the calls back out of plain text with a parser that
+#      accepts every shape small models are known to emit.
+#   2. For tool-capable models the native path stays, but a parse fault is
+#      detected (HTTP 500 or in-stream) and re-rolled with a fresh seed, then
+#      answered without tools as a last resort.
+
+_OLLAMA_SHOW_CACHE = {}        # (base url, model) -> (timestamp, info dict)
+_OLLAMA_SHOW_TTL   = 300.0     # re-probe every 5 min; a rebuild changes caps
+
+
+def _ollama_base_url(chat_url: str) -> str:
+    """'http://host:11434/api/chat' -> 'http://host:11434'."""
+    return chat_url.split("/api/")[0] if "/api/" in chat_url else chat_url.rstrip("/")
+
+
+def _ollama_show_info(model: str, chat_url: str) -> dict:
+    """What Ollama's /api/show says about `model`, cached for 5 minutes:
+    {"caps": [...], "ctx": trained context length, "declared": num_ctx a
+    Modelfile set}. Zero or empty means unknown. A failed probe returns the
+    empty answer and is deliberately NOT cached, so a transient daemon hiccup
+    cannot silently downgrade a perfectly good model."""
+    base = _ollama_base_url(chat_url)
+    key = (base, model)
+    now = time.time()
+    hit = _OLLAMA_SHOW_CACHE.get(key)
+    if hit and now - hit[0] < _OLLAMA_SHOW_TTL:
+        return hit[1]
+    empty = {"caps": [], "ctx": 0, "declared": 0}
+    try:
+        req = urllib.request.Request(
+            base + "/api/show",
+            data=json.dumps({"model": model}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log.warning(f"[OLLAMA] model probe failed for {model}: {e}")
+        return empty
+    ctx = 0
+    for k, v in (data.get("model_info") or {}).items():
+        if str(k).endswith(".context_length"):
+            try:
+                ctx = int(v)
+            except Exception:
+                ctx = 0
+            break
+    declared = 0
+    m = re.search(r"(?mi)^\s*num_ctx\s+(\d+)", str(data.get("parameters") or ""))
+    if m:
+        declared = int(m.group(1))
+    info = {"caps": list(data.get("capabilities") or []), "ctx": ctx, "declared": declared}
+    _OLLAMA_SHOW_CACHE[key] = (now, info)
+    log.info(f"[OLLAMA] {model} capabilities={info['caps']} context_length={ctx} "
+             f"modelfile_num_ctx={declared or '-'}")
+    return info
+
+
+def _ollama_model_caps(model: str, chat_url: str) -> list:
+    """Capabilities Ollama advertises for `model`. [] means unknown, and callers
+    must treat it as "unknown" rather than "no tools"."""
+    return _ollama_show_info(model, chat_url)["caps"]
+
+
+def _ollama_uses_prompt_tools(model: str, chat_url: str) -> bool:
+    """True when we must drive tool calling ourselves from the prompt.
+
+    A model with no 'tools' capability has no Go parser attached and cannot
+    take a `tools` key at all. An empty (failed) probe returns False so we fall
+    back to the native path rather than guess.
+    """
+    caps = _ollama_model_caps(model, chat_url)
+    return bool(caps) and "tools" not in caps
+
+
+def _ollama_has_thinking(model: str, chat_url: str) -> bool:
+    """True when the model can stream a chain of thought. Only then is the
+    `think` key sent, because other models reject it."""
+    return "thinking" in _ollama_model_caps(model, chat_url)
+
+
+def _tool_spec_prompt(ollama_tools: list) -> str:
+    """Render the tool schemas into the system prompt, using the Hermes/Qwen
+    <tools> convention that local model families were trained on, so adherence
+    stays high without Ollama's parser in the loop."""
+    specs = "\n".join(
+        json.dumps(t.get("function", {}), ensure_ascii=False, separators=(",", ":"))
+        for t in ollama_tools
+    )
+    return (
+        "\n\n# TOOLS\n"
+        "You have tools. Their JSON schemas, one per line:\n"
+        "<tools>\n" + specs + "\n</tools>\n\n"
+        "To call a tool, emit a block in EXACTLY this form:\n"
+        "<tool_call>\n"
+        '{"name": "<tool name>", "arguments": {<arguments as a JSON object>}}\n'
+        "</tool_call>\n\n"
+        "Rules:\n"
+        "- arguments is ALWAYS a JSON object, even when empty: {}.\n"
+        "- One <tool_call> block per call; emit several blocks to make several calls.\n"
+        "- Do not wrap the block in markdown fences and do not explain it.\n"
+        "- Never invent a tool result. The real result arrives in the next turn.\n"
+        "- When you have what you need, reply in plain prose with no <tool_call> block.\n"
+        "\n"
+        "You cannot see this machine. If the Captain's request touches a file, a\n"
+        "folder, a command, the web or your memory, and you have not already read\n"
+        "it IN THIS TURN, your first output must be a <tool_call> block. Describing\n"
+        "the contents of something you did not read is fabrication, not an answer.\n"
+    )
+
+
+# Lenient tool-call readers. Every pattern below is a shape small models have
+# actually been observed to emit. Being liberal here is the whole point: a shape
+# we fail to recognise costs a wasted round, but it can no longer crash the turn.
+_TOOLCALL_BLOCK_RE = re.compile(
+    r"<\s*tool_call\s*>(.*?)(?:<\s*/\s*tool_call\s*>|\Z)", re.S | re.I)
+_FUNC_EQ_RE = re.compile(
+    r"<\s*function\s*=\s*([A-Za-z0-9_.\-]+)\s*>(.*?)(?:<\s*/\s*function\s*>|\Z)", re.S | re.I)
+_INVOKE_RE = re.compile(
+    r"<\s*invoke\s+name\s*=\s*[\"']?([A-Za-z0-9_.\-]+)[\"']?\s*>(.*?)(?:<\s*/\s*invoke\s*>|\Z)",
+    re.S | re.I)
+_PARAM_ANY_RE = re.compile(
+    r"<\s*parameter\s*(?:=|\s+name\s*=)\s*[\"']?([A-Za-z0-9_.\-]+)[\"']?\s*>(.*?)"
+    r"(?:<\s*/\s*parameter\s*>|\Z)", re.S | re.I)
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json|tool_call|tool)?\s*(\{.*?\})\s*```", re.S | re.I)
+# Wrapper tags that carry no payload of their own but must not leak to the Captain.
+_ORPHAN_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:tool_call|function_calls|invoke|function|parameter|tool_response)"
+    r"(?:\s*=[^>]*|\s+[^>]*)?>", re.I)
+
+
+def _first_json_object(blob: str):
+    """First balanced {...} in `blob`, parsed. None when there is not one."""
+    depth = 0
+    in_str = False
+    escape = False
+    start = -1
+    for i, ch in enumerate(blob or ""):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    try:
+                        return json.loads(blob[start:i + 1])
+                    except Exception:
+                        start = -1
+    return None
+
+
+def _coerce_arg(raw: str, prop_schema: dict):
+    """Tag-style parameters arrive as raw strings. Cast them to the type the
+    tool's own schema declares, so execute_python(timeout=60) is an int, not '60'."""
+    val = (raw or "").strip()
+    typ = (prop_schema or {}).get("type")
+    try:
+        if typ == "integer":
+            return int(val)
+        if typ == "number":
+            return float(val)
+        if typ == "boolean":
+            low = val.lower()
+            if low in ("true", "yes", "1"):
+                return True
+            if low in ("false", "no", "0"):
+                return False
+        if typ in ("object", "array"):
+            return json.loads(val)
+    except Exception:
+        pass          # unparseable for the declared type: hand over the string
+    return val
+
+
+def _args_from_tags(body: str, props: dict) -> dict:
+    """Pull <parameter=k>v</parameter> and <parameter name="k">v</parameter> pairs."""
+    args = {}
+    for pm in _PARAM_ANY_RE.finditer(body or ""):
+        key = pm.group(1)
+        args[key] = _coerce_arg(pm.group(2), (props or {}).get(key))
+    return args
+
+
+def _normalize_json_call(obj, valid_tool_names: set, strict: bool):
+    """Turn a parsed JSON object into a tool call, or None.
+
+    strict=True demands a known tool name (used for loose, unmarked JSON found
+    in prose). strict=False accepts an unknown name too, because the model
+    wrapped it in an explicit <tool_call> block and clearly MEANT a call:
+    letting it through makes execute_tool answer "Unknown tool: x", which the
+    model can read and correct, instead of the block leaking into the reply.
+    """
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or obj.get("tool") or obj.get("function")
+    if isinstance(name, dict):                       # {"function": {"name": ...}}
+        inner = name
+        name = inner.get("name")
+        obj = {**obj, "arguments": inner.get("arguments", obj.get("arguments"))}
+    if not isinstance(name, str) or not name:
+        return None
+    if strict and name not in valid_tool_names:
+        return None
+    args = obj.get("arguments")
+    if args is None:
+        args = obj.get("parameters")
+    if args is None:
+        args = obj.get("input")
+    if args is None:
+        args = {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return {"function": {"name": name, "arguments": args}}
+
+
+def _parse_tool_calls_lenient(text: str, valid_tool_names: set,
+                              schemas: dict = None) -> tuple:
+    """Read tool calls out of a model's plain text, accepting every shape small
+    models emit. Returns (tool_calls, cleaned_text).
+
+    Recognised, in order of confidence:
+      1. <tool_call>{"name":..,"arguments":{..}}</tool_call>       (canonical)
+      2. <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>
+         (the shape that makes Ollama's Go XML parser abort the turn)
+      3. bare <function=NAME>... / <invoke name="NAME">...         (unwrapped)
+      4. ```json {"name":..,"arguments":{..}} ```                  (fenced)
+      5. unmarked JSON in prose                    (via _extract_tool_calls_from_text)
+
+    Unclosed tags are handled: every pattern terminates at \\Z, so a response
+    truncated mid-tag still yields its call instead of losing it.
+    """
+    if not text:
+        return [], text
+    schemas = schemas or {}
+
+    def _props(name: str) -> dict:
+        return ((schemas.get(name) or {}).get("properties") or {})
+
+    found, spans = [], []
+
+    # 1 + 2: explicit <tool_call> blocks
+    for m in _TOOLCALL_BLOCK_RE.finditer(text):
+        inner = (m.group(1) or "").strip()
+        before = len(found)
+        call = _normalize_json_call(_first_json_object(inner), valid_tool_names, strict=False)
+        if call:
+            found.append(call)
+        else:
+            for fm in list(_FUNC_EQ_RE.finditer(inner)) + list(_INVOKE_RE.finditer(inner)):
+                nm = fm.group(1)
+                found.append({"function": {"name": nm,
+                                           "arguments": _args_from_tags(fm.group(2), _props(nm))}})
+        if len(found) > before:
+            spans.append((m.start(), m.end()))
+
+    def _covered(a: int, b: int) -> bool:
+        return any(s <= a and b <= e for s, e in spans)
+
+    # 3: bare tag-style calls that were never wrapped in <tool_call>
+    for rx in (_FUNC_EQ_RE, _INVOKE_RE):
+        for fm in rx.finditer(text):
+            if _covered(fm.start(), fm.end()):
+                continue
+            nm = fm.group(1)
+            if nm not in valid_tool_names:
+                continue          # unwrapped AND unknown: too weak to act on
+            found.append({"function": {"name": nm,
+                                       "arguments": _args_from_tags(fm.group(2), _props(nm))}})
+            spans.append((fm.start(), fm.end()))
+
+    # 4: fenced JSON the model wrapped in markdown despite being told not to
+    for fm in _FENCED_JSON_RE.finditer(text):
+        if _covered(fm.start(), fm.end()):
+            continue
+        call = _normalize_json_call(_first_json_object(fm.group(1)), valid_tool_names, strict=True)
+        if call:
+            found.append(call)
+            spans.append((fm.start(), fm.end()))
+
+    cleaned = text
+    for s, e in sorted(spans, reverse=True):
+        cleaned = cleaned[:s] + cleaned[e:]
+
+    # 5: unmarked JSON left in the prose
+    if not found:
+        loose, cleaned2 = _extract_tool_calls_from_text(cleaned, valid_tool_names)
+        if loose:
+            found.extend(loose)
+            cleaned = cleaned2
+
+    # Strip any wrapper tags left behind so they never reach the Captain.
+    cleaned = _ORPHAN_TAG_RE.sub("", cleaned).strip()
+    return found, cleaned
+
+
+# Tokens that can begin tool-call markup. In prompt mode the tool call IS the
+# content, so everything from the first of these onward must be held back:
+# raw <tool_call> tags must never render as chat text on the Captain's screen.
+_STREAM_SNIFF = ("<tool_call", "<function", "<invoke", "<parameter", "<tool_response")
+
+
+def _stream_guard_split(buf: str) -> tuple:
+    """Split a streaming buffer into (emit_now, hold_back, tripped).
+
+    tripped=True once tool-call markup has definitely begun; the caller stops
+    emitting for the rest of the round. Until then a trailing partial '<...'
+    that could still grow into a tag is held back, so a tag can never reach the
+    screen one character at a time.
+    """
+    low = buf.lower()
+    hits = [low.find(t) for t in _STREAM_SNIFF if low.find(t) != -1]
+    if hits:
+        cut = min(hits)
+        return buf[:cut], "", True
+    pos = buf.rfind("<")
+    if pos == -1:
+        return buf, "", False
+    tail = low[pos:]
+    if any(t.startswith(tail) for t in _STREAM_SNIFF):
+        return buf[:pos], buf[pos:], False
+    return buf, "", False
+
+
+def _flush_tail(cleaned: str, streamed: str) -> str:
+    """Return the part of `cleaned` that is not on the Captain's screen yet.
+
+    `streamed` is what _stream_guard_split already sent, token by token.
+    `cleaned` is the SAME reply after _parse_tool_calls_lenient excised tool-call
+    markup and ran .strip() over the whole string. That strip alone makes the
+    two diverge whenever the model opens its reply with a newline.
+
+    A bare `cleaned.startswith(streamed)` check that emits nothing when it fails
+    lets a single leading newline swallow the entire rest of the answer: the
+    Captain sees the text up to the point the guard tripped and nothing after
+    it, while the full reply is still written to history.
+
+    Align on visible characters instead, skipping whitespace on both sides, and
+    return everything from the first position that has not been shown. Worst
+    case this repeats a few characters; it can no longer drop the answer.
+    """
+    if not cleaned:
+        return ""
+    if not streamed:
+        return cleaned
+    if cleaned.startswith(streamed):
+        return cleaned[len(streamed):]          # exact match, fast path
+
+    i = j = 0
+    n, m = len(cleaned), len(streamed)
+    # Index in `cleaned` just past the last visible character confirmed on screen.
+    anchor = 0
+    while i < n and j < m:
+        if cleaned[i].isspace():
+            i += 1
+            continue
+        if streamed[j].isspace():
+            j += 1
+            continue
+        if cleaned[i] != streamed[j]:
+            break                                # genuine divergence
+        i += 1
+        j += 1
+        anchor = i
+
+    if j < m:
+        # Visible text itself diverged. Everything from the break point on is
+        # either unshown or shown differently; emit it rather than lose it.
+        return cleaned[i:]
+
+    # Every visible character of `streamed` is accounted for, so the junction is
+    # pure whitespace. Emit only the whitespace the screen has not had yet, so a
+    # paragraph break survives the handoff instead of collapsing or doubling.
+    shown_ws = len(streamed) - len(streamed[:len(streamed)].rstrip())
+    run = 0
+    while anchor + run < n and cleaned[anchor + run].isspace():
+        run += 1
+    return cleaned[anchor + min(shown_ws, run):]
+
+
+def _render_tool_calls_as_text(tool_calls: list) -> str:
+    """Re-render executed calls in canonical form for the assistant turn.
+
+    In prompt mode the model has no 'tools' capability, so Ollama's renderer
+    DROPS a structured `tool_calls` field on an assistant message and the model
+    simply re-issues the same call. Writing the calls back as text keeps the
+    model's own record of what it already did, which is what stops it looping
+    on an identical call.
+    """
+    out = []
+    for tc in tool_calls:
+        fn = tc.get("function", {}) or {}
+        try:
+            args = json.dumps(fn.get("arguments", {}), ensure_ascii=False)
+        except Exception:
+            args = "{}"
+        out.append('<tool_call>\n{"name": "%s", "arguments": %s}\n</tool_call>'
+                   % (fn.get("name", ""), args))
+    return "\n".join(out)
+
+
+_XML_PARSE_FAULT_MARKERS = (
+    "xml syntax",          # Go encoding/xml: "element <function> closed by </parameter>"
+    "tool call parsing",   # Ollama's own wrapper text
+    "unexpected eof",      # tool-call block truncated mid-tag
+    "closed by",           # mismatched tag pair, however phrased
+)
+
+
+def _is_xml_parse_fault(text: str) -> bool:
+    """True when an Ollama error is its XML tool-call parser rejecting a
+    malformed tag, rather than a real failure.
+
+    Ollama surfaces this fault TWO ways depending on timing: as a pre-stream
+    HTTP 500, or, once the first chunk has already flushed, as an in-stream
+    NDJSON error object on an HTTP 200 response. Both are the same sampling
+    artifact and both are safe to re-roll.
+    """
+    t = (text or "").lower()
+    return any(m in t for m in _XML_PARSE_FAULT_MARKERS)
+
+
+# -- Context-window budget ---------------------------------------------------
+# Ollama silently truncates a prompt that does not fit num_ctx, and its default
+# window is small (often 2048 to 4096 tokens). A system prompt cut from the
+# front loses the instructions first, so the model looks broken. This runner
+# therefore always sends options.num_ctx explicitly. The size comes from the
+# model itself (its trained context length from /api/show, or the num_ctx its
+# Modelfile declares), never a hard-coded guess, and is capped to what a
+# typical machine can hold: a bigger window costs memory and prefill time.
+#
+#   DATA_OLLAMA_NUM_CTX  environment variable: the cap, instead of 16384
+#
+# When the model's window cannot be read the conservative default is 8192.
+OLLAMA_DEFAULT_CTX     = 8192    # used when the model's window cannot be read
+OLLAMA_CTX_CAP         = 16384   # default cap; DATA_OLLAMA_NUM_CTX overrides it
+OLLAMA_CTX_FLOOR       = 2048    # never ask for less than this
+OLLAMA_MAX_PREDICT     = 4096    # ceiling for one reply's tokens (a quarter of the window below that)
+OLLAMA_MAX_LOOPS       = 8       # tool rounds per turn; each one re-reads the whole prompt
+OLLAMA_MAX_TOOL_CHARS  = 6000    # ceiling for one tool result (about 1,900 tokens)
+OLLAMA_CHARS_PER_TOKEN = 3.2     # deliberately pessimistic estimate for budget math
+
+# Qwen3 and DeepSeek-R1 class local models are REASONING models. With thinking
+# enabled they stream their chain of thought into message.thinking and leave
+# message.content empty until the very end, so a client that only reads
+# .content sees zero bytes. Keep this False for the chat panes.
+OLLAMA_THINKING = False
+
+
+def _ollama_ctx_cap() -> tuple:
+    """(cap, explicit): DATA_OLLAMA_NUM_CTX when it is a usable number, else
+    the built-in cap."""
+    raw = (os.environ.get("DATA_OLLAMA_NUM_CTX") or "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v >= OLLAMA_CTX_FLOOR:
+                return v, True
+        except ValueError:
+            pass
+        log.warning(f"[OLLAMA] ignoring DATA_OLLAMA_NUM_CTX={raw!r}: need a whole number "
+                    f"of at least {OLLAMA_CTX_FLOOR}")
+    return OLLAMA_CTX_CAP, False
+
+
+def _ollama_num_ctx(model: str, chat_url: str) -> tuple:
+    """(num_ctx, why) for this model: its own context length capped for this
+    machine. Never raises."""
+    try:
+        cap, explicit = _ollama_ctx_cap()
+        info = _ollama_show_info(model, chat_url)
+        model_ctx = int(info.get("ctx") or 0)
+        declared = int(info.get("declared") or 0)
+        if model_ctx:
+            ctx, why = min(model_ctx, cap), "model"
+            if model_ctx > cap:
+                why = "env cap" if explicit else "cap"
+        elif explicit:
+            ctx, why = cap, "env"
+        else:
+            ctx, why = min(OLLAMA_DEFAULT_CTX, cap), "default"
+        if declared and not explicit and declared < ctx:
+            ctx, why = declared, "modelfile"
+        return max(OLLAMA_CTX_FLOOR, ctx), why
+    except Exception as e:
+        log.warning(f"[OLLAMA] could not size the context window: {e}")
+        return OLLAMA_DEFAULT_CTX, "default"
+
+
+def _ollama_gen_reserve(num_ctx: int) -> int:
+    """Tokens set aside for the reply: a quarter of the window, at most 4096."""
+    return max(512, min(OLLAMA_MAX_PREDICT, int(num_ctx) // 4))
+
+
+def _ollama_budget(num_ctx: int) -> int:
+    """Prompt tokens allowed: the window minus the reply reserve."""
+    return int(num_ctx) - _ollama_gen_reserve(num_ctx)
+
+
+def _ollama_max_tool_chars(num_ctx: int) -> int:
+    """Cap for one tool result, scaled so a small window is not swamped: at most
+    a quarter of the prompt budget, never above OLLAMA_MAX_TOOL_CHARS."""
+    quarter = int(_ollama_budget(num_ctx) * OLLAMA_CHARS_PER_TOKEN / 4)
+    return max(1500, min(OLLAMA_MAX_TOOL_CHARS, quarter))
+
+
+def _ollama_est_tokens(messages: list, tools_json_len: int = 0) -> int:
+    """Rough, deliberately pessimistic token estimate for an Ollama chat payload."""
+    chars = 0
+    for m in messages:
+        chars += len(str(m.get("content", "") or ""))
+        for tc in (m.get("tool_calls") or []):
+            try:
+                chars += len(json.dumps(tc))
+            except Exception:
+                chars += 200
+    return int((chars + tools_json_len) / OLLAMA_CHARS_PER_TOKEN)
+
+
+def _ollama_fit_instructions(num_ctx: int, tools: list, voice: bool = False) -> tuple:
+    """Pick the richest system prompt that still leaves room for a conversation.
+
+    Returns (soul, tools, level, tools_trimmed). The soul plus the tool schemas
+    must leave a quarter of the prompt budget (at least 1,200 tokens) free for
+    the request and its tool results. When the full local soul does not fit it
+    shrinks to level 1, then to level 2 (identity plus working rules); if even
+    that is too big the tool list is cut to the minimum set. Never raises.
+    """
+    budget = _ollama_budget(num_ctx)
+    room = max(1200, budget // 4)
+    tool_chars = len(json.dumps(tools))
+    soul, level = "", 0
+    for level in ((0,) if voice else (0, 1, 2)):
+        try:
+            soul = _load_soul(mode="cli") if voice else _load_soul_local(level=level)
+        except Exception as e:
+            log.warning(f"[OLLAMA] soul level {level} failed to build: {e}")
+            soul = _LOCAL_MIN_IDENTITY
+            level = 2
+            break
+        if int((len(soul) + tool_chars) / OLLAMA_CHARS_PER_TOKEN) + room <= budget:
+            return soul, tools, level, False
+    small = [t for t in tools if t["function"]["name"] in _OLLAMA_MIN_TOOLS]
+    if small and len(small) < len(tools):
+        return soul, small, level, True
+    return soul, tools, level, False
+
+
+def _ollama_fit_prompt(prompt: str, soul_tokens: int, num_ctx: int) -> str:
+    """Trim the oldest part of the request when it alone would crowd out tool
+    results. It keeps the end, which is the Captain's actual message."""
+    cap_tokens = max(600, int((_ollama_budget(num_ctx) - soul_tokens) * 0.6))
+    if int(len(prompt) / OLLAMA_CHARS_PER_TOKEN) <= cap_tokens:
+        return prompt
+    keep = int(cap_tokens * OLLAMA_CHARS_PER_TOKEN)
+    tail = prompt[-keep:]
+    nl = tail.find("\n")
+    if 0 <= nl < 400:
+        tail = tail[nl + 1:]
+    log.warning(f"[OLLAMA] request of {len(prompt)} chars trimmed to {len(tail)} to fit the "
+                f"{num_ctx}-token window")
+    return "[Earlier conversation trimmed to fit this model's context window.]\n" + tail
+
+
+def _ollama_prune(messages: list, tools_json_len: int, send_sse=None,
+                  num_ctx: int = OLLAMA_DEFAULT_CTX) -> list:
+    """
+    Drop the OLDEST tool results until the payload fits the context window.
+    Always keeps messages[0] (system soul) and messages[1] (the user prompt):
+    truncation from the front is precisely what makes a model lose its
+    instructions.
+    """
+    budget = _ollama_budget(num_ctx)
+    if _ollama_est_tokens(messages, tools_json_len) <= budget:
+        return messages
+    head, tail = messages[:2], list(messages[2:])
+    dropped = 0
+    while tail and _ollama_est_tokens(head + tail, tools_json_len) > budget:
+        tail.pop(0)
+        dropped += 1
+    # Never leave a "tool" result whose originating assistant tool_calls message
+    # was just pruned away: an orphaned tool role confuses the chat template.
+    while tail and tail[0].get("role") == "tool":
+        tail.pop(0)
+        dropped += 1
+    if dropped:
+        log.warning(f"[OLLAMA] context guard pruned {dropped} old message(s) to stay under {budget} tokens")
+        if send_sse:
+            send_sse('thinking', f"*Context guard: pruned {dropped} older tool result(s) to fit the window*")
+    return head + tail
+
+
+def _ollama_salvage_answer(p: dict, messages: list, send_sse, note: str = "",
+                           num_ctx: int = OLLAMA_DEFAULT_CTX, think_cap: bool = False) -> tuple:
+    """One final completion with NO tools offered, to turn a round-limit
+    dead-end into an actual answer.
+
+    Hitting the tool-round ceiling used to end the turn with an apology and
+    nothing else, discarding everything the model had already gathered. This
+    spends one more completion turning that material into prose instead.
+    Returns (text, in_tokens, out_tokens).
+
+    NOTE: omitting the `tools` key does NOT stop a model emitting a tool call:
+    a model-scoped parser fires on every response regardless of the request,
+    and in prompt mode the schemas are in the system prompt anyway. So tool-call
+    markup is filtered out of the stream here rather than assumed absent.
+    """
+    convo = list(messages) + [{
+        "role": "user",
+        "content": note or ("You have used your entire tool budget for this turn and no further "
+                    "tool calls are possible. Answer the Captain NOW in plain prose using "
+                    "only what you already gathered above. State what you found, and state "
+                    "plainly what you could not determine and why. Do not promise further "
+                    "action and do not ask to run another tool."),
+    }]
+    payload = {
+        "model":    p["model"],
+        "stream":   True,
+        "messages": convo,
+        "options":  {"num_ctx": num_ctx, "num_predict": min(1024, _ollama_gen_reserve(num_ctx))},
+    }
+    if think_cap:
+        payload["think"] = OLLAMA_THINKING
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(p.get("url") or OLLAMA_CHAT_URL, data=body,
+                                 headers={"Content-Type": "application/json"})
+    text, tin, tout = "", 0, 0
+    _streamed, _pending, _tripped = "", "", False
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("error"):
+                    log.warning(f"[OLLAMA] salvage stream error: {ev['error']}")
+                    break
+                chunk = (ev.get("message", {}) or {}).get("content", "") or ""
+                if chunk:
+                    text += chunk
+                    if not _tripped:
+                        _pending += chunk
+                        _emit, _pending, _tripped = _stream_guard_split(_pending)
+                        if _emit:
+                            _streamed += _emit
+                            send_sse("token", _emit)
+                if ev.get("done"):
+                    tin  = int(ev.get("prompt_eval_count", 0))
+                    tout = int(ev.get("eval_count", 0))
+                    break
+    except Exception as e:
+        log.warning(f"[OLLAMA] salvage answer failed: {e}")
+    # This is the last word of the turn, so it must be prose. Drop any tool-call
+    # markup the model produced anyway, and flush the rest of the prose.
+    _, cleaned = _parse_tool_calls_lenient(text, {t["name"] for t in TOOLS})
+    _tail = _flush_tail(cleaned, _streamed)
+    if _tail:
+        send_sse("token", _tail)
+    return cleaned.strip(), tin, tout
+
+
 def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
     """
-    Ollama runner with full agentic tool-calling.
-    Uses Ollama 0.4+ /api/chat tools parameter. Loops up to MAX_LOOPS times executing
-    any tools the model calls, then streams the final text response back.
+    Ollama runner with agentic tool-calling, sized for small local models.
+    Loops up to OLLAMA_MAX_LOOPS times executing any tools the model calls, then
+    streams the final text response back.
 
-    Requires a tool-capable model (qwen2.5-coder, llama3.1+, mistral, qwen3, etc.)
-    on a running Ollama daemon at localhost:11434.
+    Works with stock models (qwen2.5-coder, llama3.1+, mistral, qwen3, and
+    models with no tool support at all, which run in prompt-tools mode) on a
+    running Ollama daemon at localhost:11434. See the local-model hardening
+    notes above for how the soul, tool list, context window and loop guards are
+    kept inside what a small model can hold.
     """
     global _session_turns
     # Read from the active provider so "ollama" (7B coder) and "ollama-small"
@@ -10895,15 +13081,45 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
     # the thread-local override so voice requests can pin "ollama-small" without
     # affecting a concurrent chat request.
     p = PROVIDERS.get(_current_provider_id(), PROVIDERS["ollama"])
-    soul    = _load_soul(mode="cli")
-    prompt  = _build_history_prompt(message, project_path)
-    ollama_tools = _tools_for_ollama()
+    _chat_url = p.get("url") or OLLAMA_CHAT_URL
+    ollama_tools = _tools_for_ollama(core_only=True)
     _ro = _turn_read_only()
     if _ro:
         ollama_tools = [t for t in ollama_tools if t["function"]["name"] in _READ_ONLY_TOOLS]
 
-    send_sse('thinking', f"*Ollama Mode — {p['model']} ({len(ollama_tools)} tools)*")
-    log.info(f"[OLLAMA] starting model={p['model']} tools={len(ollama_tools)} prompt_len={len(prompt)}")
+    # Context window: read from the model and capped for this machine. The soul
+    # and tool schemas must leave room for the conversation inside it; when they
+    # cannot, the soul shrinks (identity plus working rules) and, as a last
+    # resort, so does the tool list. Voice mode keeps its own tiny soul.
+    _num_ctx, _ctx_why = _ollama_num_ctx(p["model"], _chat_url)
+    _prompt_tools = _ollama_uses_prompt_tools(p["model"], _chat_url)
+    _think_cap    = _ollama_has_thinking(p["model"], _chat_url)
+    soul, ollama_tools, _soul_level, _tools_trimmed = _ollama_fit_instructions(
+        _num_ctx, ollama_tools, voice=VOICE_CONVERSATION_MODE)
+    if _soul_level or _tools_trimmed:
+        log.warning(f"[OLLAMA] {_num_ctx}-token window is tight for {p['model']}: using soul "
+                    f"level {_soul_level}" + (f" and only {len(ollama_tools)} tools" if _tools_trimmed else ""))
+        send_sse('thinking', "*This model's context window is small, so instructions are trimmed. "
+                             "Set DATA_OLLAMA_NUM_CTX higher or pick a model with a larger window "
+                             "for fuller answers.*")
+    prompt  = _build_history_prompt(message, project_path)
+    _schemas = {t["name"]: t.get("input_schema", {}) for t in TOOLS}
+    _tools_json_len = len(json.dumps(ollama_tools))
+
+    # A model with no 'tools' capability has no tool-call parser attached and
+    # would reject a `tools` key. For those the schemas go into the system
+    # prompt and the calls are read back out of plain text.
+    if _prompt_tools:
+        soul = soul + _tool_spec_prompt(ollama_tools)
+        # The schemas now live in the system prompt, so they are already counted
+        # by the soul. Zero here keeps the budget math from charging them twice.
+        _tools_json_len = 0
+    prompt = _ollama_fit_prompt(prompt, _ollama_est_tokens([{"content": soul}], _tools_json_len), _num_ctx)
+
+    _mode_label = "prompt-tools" if _prompt_tools else "native-tools"
+    send_sse('thinking', f"*Ollama Mode - {p['model']} ({len(ollama_tools)} tools, {_mode_label})*")
+    log.info(f"[OLLAMA] starting model={p['model']} tools={len(ollama_tools)} mode={_mode_label} "
+             f"num_ctx={_num_ctx} ({_ctx_why}) soul_level={_soul_level} prompt_len={len(prompt)}")
 
     valid_tool_names = {t["name"] for t in TOOLS}
     if _ro:
@@ -10919,20 +13135,89 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
     out_tokens   = 0
     fatal_error  = ""
 
-    for loop in range(MAX_LOOPS):
-        body = json.dumps({
+    # Anti-spiral state. A small local model that gets a failing tool result does
+    # not conclude "the tool is broken": it rewords the same call and tries
+    # again until the round budget is gone. Worse, _ollama_prune() deletes the
+    # oldest tool results to protect the context window, which ERASES the
+    # model's own record of what it already tried. These guards live in Python
+    # state, so pruning cannot erase them.
+    _seen_calls   = {}   # (tool, canonical args) -> one-line digest of the result
+    _fail_streak  = 0    # consecutive failed or empty tool results
+    _call_log     = []   # every call attempted this turn, for the wrap-up notice
+    _max_tool_chars = _ollama_max_tool_chars(_num_ctx)
+    # Ollama's tool-call parser reads calls as strict XML and turns ANY malformed
+    # tag into an HTTP 500 that kills the whole turn. That is a sampling
+    # artifact, not a real failure, so the same prompt usually succeeds on a
+    # re-roll. Retry a parse-level fault instead of aborting.
+    _parse_retries = 4
+    _reroll_jitter = 0      # >0 after a parse fault; forces a different sample path
+    _parse_dead    = ""     # set when re-rolls are exhausted; triggers a prose salvage
+    _reroll        = False  # per-round flag set by the in-stream error path
+    _fallbacks     = {"tools": False, "think": False}   # one-shot capability fallbacks
+
+    def _is_failure(text: str) -> bool:
+        """Heuristic: did this tool result carry no usable information?"""
+        t = (text or "").strip()
+        if not t:
+            return True
+        head = t[:120].lower()
+        return any(head.startswith(pre) or pre in head for pre in (
+            "tool failure", "tool error", "error:", "no results found",
+            "file not found", "is not recognized", "invalid argument",
+            "access is denied", "permission denied", "traceback",
+            "unknown tool",   # a hallucinated tool name reached the dispatcher
+        ))
+
+    for loop in range(OLLAMA_MAX_LOOPS):
+        # Keep the payload inside num_ctx. Without this, a big tool result pushes
+        # the prompt past the window and Ollama truncates it from the front.
+        messages = _ollama_prune(messages, _tools_json_len, send_sse, _num_ctx)
+        if _ollama_est_tokens(messages, _tools_json_len) > _ollama_budget(_num_ctx):
+            fatal_error = (f"The request and instructions do not fit this model's {_num_ctx}-token "
+                           "context window. Work is incomplete. Shorten the request, or set "
+                           "DATA_OLLAMA_NUM_CTX higher if the model and machine can hold more.")
+            break
+        _opts = {"num_ctx": _num_ctx, "num_predict": _ollama_gen_reserve(_num_ctx)}
+        if _reroll_jitter:
+            # A bare re-roll is not enough: at low temperature a small model walks
+            # almost the identical token path on a repeat request and reproduces
+            # the SAME malformed tag. Force a genuinely different sample.
+            _opts["seed"]        = int(time.time_ns() % 2147483647)
+            _opts["temperature"] = round(min(0.6 + 0.15 * _reroll_jitter, 1.0), 2)
+            _opts["top_k"]       = 40
+        if VOICE_CONVERSATION_MODE:
+            # Hard token cap in voice mode: keeps TTS synthesis time bounded.
+            # About 200 tokens is four spoken sentences; matches the prompt directive.
+            _opts["num_predict"] = 200
+        _payload = {
             "model":    p["model"],
             "stream":   True,
             "messages": messages,
-            "tools":    ollama_tools,
-            # Hard token cap in voice mode — keeps TTS synthesis time bounded.
-            # ~200 tokens ≈ 4 spoken sentences; matches the prompt directive.
-            **({"options": {"num_predict": 200}} if VOICE_CONVERSATION_MODE else {}),
-        }).encode("utf-8")
-        req = urllib.request.Request(p["url"], data=body, headers={"Content-Type": "application/json"})
+            "options":  _opts,
+        }
+        if not _prompt_tools:
+            _payload["tools"] = ollama_tools
+        # Reasoning models stream a chain of thought and leave content empty
+        # until the end, so thinking is switched off where the model supports
+        # the switch. Other models reject the key, so it is sent only then.
+        if _think_cap:
+            _payload["think"] = OLLAMA_THINKING
+        body = json.dumps(_payload).encode("utf-8")
+        req = urllib.request.Request(_chat_url, data=body, headers={"Content-Type": "application/json"})
 
         assistant_text = ""
         tool_calls     = []
+        _reroll        = False
+        thinking_buf   = ""
+        received_done  = False
+        done_reason    = ""
+        round_in       = 0
+        round_out      = 0
+        # Prompt-mode stream guard: what we actually put on screen, what is held
+        # back pending a possible tag, and whether markup has started.
+        _streamed      = ""
+        _pending       = ""
+        _tripped       = False
 
         try:
             with urllib.request.urlopen(req, timeout=600) as resp:
@@ -10943,36 +13228,156 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
                     try:
                         ev = json.loads(line)
                     except json.JSONDecodeError:
-                        continue
+                        fatal_error = "Ollama returned an invalid stream chunk. Work is incomplete."
+                        break
+
+                    # Ollama can send HTTP 200 followed by an NDJSON error.
+                    # Never execute buffered calls from an unsuccessful response.
+                    if ev.get("error"):
+                        _err = str(ev["error"])
+                        # The XML tool-call parse fault lands HERE rather than as
+                        # an HTTP 500 whenever the first chunk already flushed, so
+                        # this path needs the same re-roll the HTTPError path has.
+                        if _is_xml_parse_fault(_err):
+                            if _parse_retries > 0:
+                                _reroll = True
+                            else:
+                                _parse_dead = _err
+                        else:
+                            fatal_error = f"Ollama stopped: {_err}. Work is incomplete."
+                        break
 
                     msg = ev.get("message", {}) or {}
+                    # Reasoning models put chain-of-thought HERE, not in content.
+                    # Surface it on the thinking channel so a thinking-enabled
+                    # model can never look like a silent hang.
+                    think_chunk = msg.get("thinking", "") or ""
+                    if think_chunk:
+                        thinking_buf += think_chunk
+                        if len(thinking_buf) >= 160:
+                            send_sse("reasoning", thinking_buf)   # full text, unclipped
+                            thinking_buf = ""
+
                     chunk = msg.get("content", "") or ""
                     if chunk:
                         assistant_text += chunk
-                        # Stream text tokens optimistically — if tool calls come, the text was
-                        # the model's reasoning before deciding to use a tool, which is fine to show
-                        send_sse('token', chunk)
+                        if not _prompt_tools:
+                            # Native mode: tool calls arrive in message.tool_calls, never in
+                            # content, so content is always safe to show. Stream it optimistically:
+                            # if tool calls follow, this was the model's reasoning before deciding
+                            # to use a tool, which is fine to show.
+                            send_sse('token', chunk)
+                        elif not _tripped:
+                            # Prompt mode: the tool call IS the content. Emit only what cannot
+                            # turn out to be markup.
+                            _pending += chunk
+                            _emit, _pending, _tripped = _stream_guard_split(_pending)
+                            if _emit:
+                                _streamed += _emit
+                                send_sse('token', _emit)
 
-                    # Tool calls usually appear on the final chunk
+                    # Calls can arrive in separate chunks. Preserve every call.
                     if msg.get("tool_calls"):
-                        tool_calls = msg["tool_calls"]
+                        tool_calls.extend(msg["tool_calls"])
 
                     if ev.get("done"):
+                        received_done = True
+                        done_reason = ev.get("done_reason", "")
                         # Final chunk also carries usage numbers
-                        in_tokens  += int(ev.get("prompt_eval_count", 0))
-                        out_tokens += int(ev.get("eval_count", 0))
+                        round_in  = int(ev.get("prompt_eval_count", 0))
+                        round_out = int(ev.get("eval_count", 0))
+                        in_tokens  += round_in
+                        out_tokens += round_out
                         break
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read().decode("utf-8")).get("error", str(e))
+            except Exception:
+                detail = str(e)
+            _dl = str(detail).lower()
+            # Capability fallbacks, once each. They matter when the capability
+            # probe failed (so a guess was sent) or a model advertises one
+            # thing and accepts another.
+            if e.code == 400 and "support" in _dl and "tools" in _dl and not _prompt_tools \
+                    and not _fallbacks["tools"]:
+                _fallbacks["tools"] = True
+                _prompt_tools = True
+                messages[0]["content"] = messages[0]["content"] + _tool_spec_prompt(ollama_tools)
+                _tools_json_len = 0
+                log.warning(f"[OLLAMA] {p['model']} rejected the tools key ({detail}); "
+                            "switching to prompt-tools mode")
+                continue
+            if e.code == 400 and "support" in _dl and "think" in _dl and _think_cap \
+                    and not _fallbacks["think"]:
+                _fallbacks["think"] = True
+                _think_cap = False
+                log.warning(f"[OLLAMA] {p['model']} rejected the think key ({detail}); retrying without it")
+                continue
+            _is_parse_fault = e.code == 500 and _is_xml_parse_fault(detail)
+            if _is_parse_fault and _parse_retries > 0:
+                _parse_retries -= 1
+                _reroll_jitter += 1
+                log.warning(f"[OLLAMA] tool-call parse fault ({detail}); "
+                            f"re-rolling with a fresh seed, {_parse_retries} retries left")
+                send_sse("thinking", "*Malformed tool call from the model. Re-rolling.*")
+                continue
+            if _is_parse_fault:
+                _parse_dead = detail
+                break
+            fatal_error = f"Ollama HTTP {e.code}: {detail}. Work is incomplete."
+            break
         except urllib.error.URLError as e:
-            fatal_error = f"Ollama unreachable at {p['url']} ({e}). Is the daemon running?"
+            fatal_error = f"Ollama unreachable at {_chat_url} ({e}). Is the daemon running? Work is incomplete."
             break
         except Exception as e:
             log.exception(f"[OLLAMA] stream error: {e}")
-            fatal_error = f"Ollama error: {e}"
+            fatal_error = f"Ollama error: {e}. Work is incomplete."
             break
 
-        # Fallback: some Ollama models emit tool-call-shaped JSON in text content
-        # instead of the structured tool_calls field. Scan for it.
-        if not tool_calls and assistant_text:
+        if thinking_buf.strip():
+            send_sse("reasoning", thinking_buf)   # the tail under the batch size
+            thinking_buf = ""
+        log.info(f"[OLLAMA] round={loop+1} done={received_done} reason={done_reason!r} "
+                 f"in={round_in} out={round_out} tools={len(tool_calls)} text_len={len(assistant_text)}")
+        if _reroll:
+            _parse_retries -= 1
+            _reroll_jitter += 1
+            log.warning(f"[OLLAMA] in-stream tool-call parse fault; re-rolling with a "
+                        f"fresh seed, {_parse_retries} retries left")
+            send_sse("thinking", "*Malformed tool call from the model. Re-rolling.*")
+            continue
+        if _parse_dead:
+            break
+        if fatal_error:
+            break
+        if not received_done:
+            fatal_error = ("Ollama's stream ended without a completion marker. Work is incomplete. "
+                           "Tool calls from this interrupted response were not executed.")
+            break
+        if done_reason == "length":
+            fatal_error = (f"Ollama reached its {_opts['num_predict']}-token limit. Work is incomplete. "
+                           "Tool calls from this truncated response were not executed.")
+            break
+
+        if _prompt_tools:
+            # Prompt mode: every tool call lives in the text, so this is the
+            # primary parse rather than a fallback. It accepts the malformed
+            # shapes that would otherwise abort the turn inside Ollama's parser.
+            tool_calls, cleaned = _parse_tool_calls_lenient(
+                assistant_text, valid_tool_names, _schemas)
+            if tool_calls:
+                log.info(f"[OLLAMA] parsed {len(tool_calls)} tool call(s) from text "
+                         f"(prompt mode): {[c['function']['name'] for c in tool_calls]}")
+            assistant_text = cleaned
+            # Flush whatever the stream guard withheld once we know it was prose
+            # and not markup. The guard only ever holds back text starting at a
+            # tag, so the visible prefix is still an exact prefix of `cleaned`.
+            _tail = _flush_tail(cleaned, _streamed)
+            if _tail:
+                send_sse('token', _tail)
+        elif not tool_calls and assistant_text:
+            # Native mode fallback: some models emit tool-call-shaped JSON in text
+            # content instead of the structured tool_calls field. Scan for it.
             fallback_calls, cleaned = _extract_tool_calls_from_text(assistant_text, valid_tool_names)
             if fallback_calls:
                 log.info(f"[OLLAMA] extracted {len(fallback_calls)} tool call(s) from text fallback")
@@ -10984,12 +13389,25 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
             final_text = assistant_text
             break
 
-        # Model wants to use tools — append its message and execute each call
-        messages.append({
-            "role":       "assistant",
-            "content":    assistant_text,
-            "tool_calls": tool_calls,
-        })
+        # Model wants to use tools: append its message and execute each call
+        if _prompt_tools:
+            # A parser-free model has no 'tools' capability, and Ollama's renderer
+            # silently DROPS a structured tool_calls field on such a model (the
+            # model then simply re-issues the same call). Write the calls back as
+            # canonical text so the model keeps its own record of what it already
+            # did: that is what stops it looping.
+            _call_text = _render_tool_calls_as_text(tool_calls)
+            messages.append({
+                "role":    "assistant",
+                "content": (assistant_text + "\n" + _call_text).strip() if assistant_text
+                           else _call_text,
+            })
+        else:
+            messages.append({
+                "role":       "assistant",
+                "content":    assistant_text,
+                "tool_calls": tool_calls,
+            })
 
         for tc in tool_calls:
             fn       = tc.get("function", {}) or {}
@@ -11000,6 +13418,8 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
                     tool_args = json.loads(tool_args)
                 except Exception:
                     tool_args = {}
+            if not isinstance(tool_args, dict):
+                tool_args = {}
 
             # Surface the tool call in the thought stream
             label  = _TOOL_LABELS.get(tool_name, tool_name.replace("_", " ").title())
@@ -11015,36 +13435,149 @@ def ask_ollama_stream(message: str, project_path: str, send_sse) -> None:
                 detail = ""
             send_sse('thinking', f"{label}{' ' + detail if detail else ''}")
 
-            _note_tool_use(tool_name)
-            if _ro and tool_name not in _READ_ONLY_TOOLS:
-                result = ("Blocked: this turn is read-only. Say that the request needs the "
-                          "strongest model and stop.")
-            else:
-                try:
-                    result = execute_tool(tool_name, tool_args)
-                except Exception as e:
-                    result = f"Tool error: {e}"
+            # Guard 1: identical call already made this turn. Do not spend a
+            # round re-running a call whose answer we already have. It survives
+            # context pruning because _seen_calls is Python state, not a message
+            # the pruner can drop.
+            try:
+                _sig = (tool_name, json.dumps(tool_args, sort_keys=True, default=str))
+            except Exception:
+                _sig = (tool_name, str(tool_args))
 
-            preview = str(result).replace('\n', ' ').strip()[:90]
-            if preview:
-                send_sse('thinking', f"  → {preview}")
+            if _sig in _seen_calls:
+                result = ("DUPLICATE CALL BLOCKED: you already ran this exact call earlier in "
+                          "this same turn and got: " + _seen_calls[_sig] + " "
+                          "Running it again cannot produce a different result. Either change "
+                          "your approach, use a different tool, or answer the Captain now with "
+                          "what you already know.")
+                log.info(f"[OLLAMA] blocked duplicate call {tool_name} {_sig[1][:80]}")
+                send_sse('thinking', "  → duplicate call blocked")
+            else:
+                _note_tool_use(tool_name)
+                if _ro and tool_name not in _READ_ONLY_TOOLS:
+                    result = ("Blocked: this turn is read-only. Say that the request needs the "
+                              "strongest model and stop.")
+                else:
+                    try:
+                        if tool_name == "recall_memory":
+                            # Matching sections only: the whole file swamps a small model.
+                            result = tool_recall_memory(str(tool_args.get("query") or ""),
+                                                        compact=True)
+                        else:
+                            result = execute_tool(tool_name, tool_args)
+                    except Exception as e:
+                        result = f"Tool error: {e}"
+                    _digest = str(result).replace(chr(10), " ").strip()[:160]
+                    _seen_calls[_sig] = _digest + ("..." if len(str(result)) > 160 else "")
+
+                preview = str(result).replace('\n', ' ').strip()[:90]
+                if preview:
+                    send_sse('thinking', f"  → {preview}")
+
+            _call_log.append(f"{tool_name}({_sig[1][:70]})")
+
+            # Guard 2: consecutive failures.
+            if _is_failure(str(result)):
+                _fail_streak += 1
+            else:
+                _fail_streak = 0
+
+            result_str = str(result)
+            if len(result_str) > _max_tool_chars:
+                _cut  = len(result_str) - _max_tool_chars
+                _note = "[... {} characters truncated to protect the {}-token context window ...]".format(
+                    _cut, _num_ctx)
+                result_str = result_str[:_max_tool_chars] + chr(10) + chr(10) + _note
+                log.info("[OLLAMA] capped {} result: {} chars dropped".format(tool_name, _cut))
+
+            # Guard 3: make the remaining budget visible. The model cannot see
+            # the round counter, so it never knows it is about to be cut off and
+            # never decides to wrap up on its own.
+            _remaining = OLLAMA_MAX_LOOPS - (loop + 1)
+            _nudges = []
+            if _fail_streak >= 3:
+                _nudges.append(
+                    "SYSTEM: {} tool calls in a row returned nothing usable. Stop trying "
+                    "variations of the same approach. Either try a genuinely different tool "
+                    "or tell the Captain plainly what failed.".format(_fail_streak))
+            if _remaining <= 1:
+                _nudges.append(
+                    "SYSTEM: this is your LAST tool round. Write your final answer to the "
+                    "Captain NOW, using what you have. Do not call another tool.")
+            elif _remaining <= 3:
+                _nudges.append(
+                    "SYSTEM: only {} tool rounds remain this turn. Start wrapping up and "
+                    "answer the Captain.".format(_remaining))
+            if _nudges:
+                result_str = result_str + chr(10) + chr(10) + (chr(10).join(_nudges))
 
             messages.append({
-                "role":    "tool",
-                "content": str(result),
+                "role":      "tool",
+                "tool_name": tool_name,
+                "content":   result_str,
             })
 
         # ...and loop back for the next response
     else:
-        # MAX_LOOPS exhausted without the model giving a tool-free final answer
-        if not final_text:
-            final_text = assistant_text or "Reached the tool-use turn limit, Captain."
+        # Round budget exhausted. Do NOT just apologize: everything gathered so
+        # far is still in `messages`, so spend one tool-free completion turning it
+        # into an answer. Only if that also fails do we report a bare stop.
+        log.warning(f"[OLLAMA] tool round limit reached after {OLLAMA_MAX_LOOPS} rounds; "
+                    f"calls this turn: {_call_log[-8:]}")
+        send_sse('thinking', "*Tool budget spent. Composing an answer from what was gathered*")
+        messages = _ollama_prune(messages, _tools_json_len, send_sse, _num_ctx)
+        send_sse('token', "\n\n")
+        _salv, _sin, _sout = _ollama_salvage_answer(p, messages, send_sse,
+                                                    num_ctx=_num_ctx, think_cap=_think_cap)
+        in_tokens  += _sin
+        out_tokens += _sout
+        if _salv:
+            _tail = (f"\n\n(Answered from {OLLAMA_MAX_LOOPS} tool rounds of gathering; "
+                     "the tool budget for this turn is spent.)")
+            send_sse('token', _tail)
+            final_text = (_salv + _tail).strip()
+        else:
+            limit_notice = (f"Stopped at the tool round limit ({OLLAMA_MAX_LOOPS} rounds) and "
+                            "could not compose a summary. Work is incomplete. Last calls: "
+                            + "; ".join(_call_log[-5:]))
+            send_sse('token', limit_notice)
+            final_text = (assistant_text + "\n\n" + limit_notice).strip()
+
+    if _parse_dead and not fatal_error:
+        # Re-rolls exhausted. Everything gathered so far is still in `messages`, so
+        # spend one tool-free completion on it instead of ending the turn with
+        # nothing. The tools key is omitted, so the model cannot be handed a call
+        # for the parser to choke on.
+        log.warning(f"[OLLAMA] parse fault survived every re-roll: {_parse_dead}")
+        send_sse('thinking', "*Tool-call parser kept rejecting the model. Answering without tools.*")
+        send_sse('token', "\n\n")
+        _psalv, _pin, _pout = _ollama_salvage_answer(
+            p, _ollama_prune(messages, _tools_json_len, send_sse, _num_ctx), send_sse,
+            note=("A tool-call formatting fault is blocking every tool call this turn, so no "
+                  "further tool can run. Answer the Captain NOW in plain prose using only what "
+                  "is already above. If you cannot answer without a tool, say so plainly in one "
+                  "line. Do not promise further action."),
+            num_ctx=_num_ctx, think_cap=_think_cap)
+        in_tokens  += _pin
+        out_tokens += _pout
+        if _psalv:
+            _ptail = ("\n\n" "(Tool calls were unavailable this turn: the local model's "
+                      "tool-call formatting kept failing to parse.)")
+            send_sse('token', _ptail)
+            final_text = (_psalv + _ptail).strip()
+        else:
+            fatal_error = (f"Ollama could not parse the model's tool call after repeated "
+                           f"attempts ({_parse_dead}). Work is incomplete.")
 
     if fatal_error:
-        send_sse('token', fatal_error)
+        log.warning(f"[OLLAMA] stopped: {fatal_error}")
+        send_sse('token', "\n\n" + fatal_error)
         final_text = fatal_error
     elif not final_text:
-        final_text = "Ollama returned no response, Captain."
+        final_text = ("Ollama finished without an answer or a tool call. Work is incomplete; "
+                      "no completion was confirmed.")
+        log.warning(f"[OLLAMA] empty response - est_prompt_tokens={_ollama_est_tokens(messages, _tools_json_len)} "
+                    f"budget={_ollama_budget(_num_ctx)} loops={loop+1}")
         send_sse('token', final_text)
 
     # Persist a clean turn pair (skip on fatal errors)
@@ -11993,7 +14526,7 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
     # the next model Auto would pick, down to the free backups.
     def _run(pid, run_sse):
         return _failover.run_turn(
-            pid, message, project_path, life.tap(run_sse),
+            pid, message, project_path, journal.tap(life.tap(run_sse)),
             runner_for=_auto_takeover_runner if auto else _provider_runner,
             set_provider=_set_provider,
             provider_available=_provider_available,
@@ -12006,6 +14539,8 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
     # asks before replacing it. Both are released in finally.
     awake = _keep_awake.acquire(f"chat turn: {kind}")
     life = _PaneLife()
+    # Journal the turn so it survives a stop, a preempt, or a bridge restart.
+    journal = _TurnJournal(message)
     try:
         retry = (auto and route.get("_auto_tier") in (_auto_router.LIGHT, _auto_router.MID)
                  and bool(_router_settings().get("escalation", True))
@@ -12019,9 +14554,11 @@ def _run_turn_with_failover(provider_id: str, message: str, project_path: str,
         if not reason or route.get("write_tools_used"):
             tap.release()
             return answered
+        journal.tail = ""               # the journal keeps only the retry's reply
         answered = _escalate_turn(route, reason, answered, message, project_path, sse, _run)
         return answered
     finally:
+        journal.close()
         life.close()
         _keep_awake.release(awake)
         try:
@@ -12972,6 +15509,8 @@ _TOOL_LABELS = {
     "calendar_update_event":   "Updating event",
     "calendar_delete_event":   "Deleting event",
     "calendar_free_busy":      "Checking availability",
+    "start_background_job":    "Starting background job",
+    "check_background_jobs":   "Checking background jobs",
 }
 
 # Crew activity tracker (Crew Deck): which officer is doing what, served
@@ -14535,21 +17074,19 @@ class Handler(BaseHTTPRequestHandler):
             "/arcade/style.css": ("arcade/style.css", "text/css; charset=utf-8"),
             "/arcade/host.js": ("arcade/host.js", "application/javascript; charset=utf-8"),
             "/arcade/host.css": ("arcade/host.css", "text/css; charset=utf-8"),
-            "/offline_maps.js": ("offline_maps.js", "application/javascript; charset=utf-8"),
-            "/offline_maps.css": ("offline_maps.css", "text/css; charset=utf-8"),
             "/usage_meter.css": ("usage_meter.css", "text/css; charset=utf-8"),
             "/pane_status.js": ("pane_status.js", "application/javascript; charset=utf-8"),
             "/slash_commands.js": ("slash_commands.js", "application/javascript; charset=utf-8"),
             "/pane_status.css": ("pane_status.css", "text/css; charset=utf-8"),
             "/auto_settings.js": ("auto_settings.js", "application/javascript; charset=utf-8"),
             "/auto_settings.css": ("auto_settings.css", "text/css; charset=utf-8"),
-            "/offline_archive.js": ("offline_archive.js", "application/javascript; charset=utf-8"),
-            "/":             ("index.html", "text/html; charset=utf-8"),
+            "/":           ("index.html", "text/html; charset=utf-8"),
             "/index.html":   ("index.html", "text/html; charset=utf-8"),
             "/app.js":       ("app.js",     "application/javascript; charset=utf-8"),
             "/theme.css":    ("theme.css",  "text/css; charset=utf-8"),
             "/event_horizon.css": ("event_horizon.css", "text/css; charset=utf-8"),
             "/terminal.css": ("terminal.css", "text/css; charset=utf-8"),
+            "/osiris.css": ("osiris.css", "text/css; charset=utf-8"),
             "/appearance.mjs": ("appearance.mjs", "application/javascript; charset=utf-8"),
             "/embedded_theme.js": ("embedded_theme.js", "application/javascript; charset=utf-8"),
             "/skill_search.js": ("skill_search.js", "application/javascript; charset=utf-8"),
@@ -14937,6 +17474,18 @@ class Handler(BaseHTTPRequestHandler):
                             body = f"(could not read: {e})"
                         roster.append({"id": oid, "name": name, "path": str(f),
                                        "content": body, "avatar": _agent_avatar_url(oid)})
+                # The main assistant has no officer file. Its personality is the
+                # soul file the chat prompt actually reads (SOUL.md), so show and
+                # edit that, starting from the built-in identity on a fresh install.
+                if not any(r["id"] == "data" for r in roster):
+                    soul_path = HERMES_DIR / "SOUL.md"
+                    try:
+                        soul_body = (soul_path.read_text(encoding="utf-8", errors="replace")
+                                     if soul_path.is_file() else _COMPUTER_IDENTITY)
+                    except Exception as e:
+                        soul_body = f"(could not read: {e})"
+                    roster.insert(0, {"id": "data", "name": "DATA", "path": str(soul_path),
+                                      "content": soul_body, "avatar": _agent_avatar_url("data")})
             except Exception as e:
                 self._json({"error": str(e), "agents": []}, 500); return
             self._json({"agents": roster, "dir": str(agents_dir)})
@@ -14992,6 +17541,25 @@ class Handler(BaseHTTPRequestHandler):
             client_id = (_q.get("client_id", [""])[0] or "_legacy").strip()
             events = _drain_ui_events(client_id)
             self._json({"events": events})
+
+        elif path == "/jobs" or path.startswith("/jobs/"):
+            # Background job registry. GET /jobs lists; GET /jobs/<id> details;
+            # GET /jobs/pending returns undelivered reports without consuming them.
+            if path == "/jobs/pending":
+                self._json({"reports": _bg_pending_reports()})
+                return
+            jid = path[len("/jobs/"):].strip("/") if path.startswith("/jobs/") else ""
+            with _bg_jobs_lock:
+                jobs = list(_bg_jobs.values())
+            if jid:
+                job = next((j for j in jobs if j["id"] == jid), None)
+                if job is None:
+                    self._json({"error": f"no job {jid}"}, 404)
+                else:
+                    self._json(_bg_snapshot(job))
+            else:
+                jobs.sort(key=lambda x: x.get("started_at") or 0, reverse=True)
+                self._json({"jobs": [_bg_snapshot(j) for j in jobs]})
 
         elif path == "/panes":
             # Inter-pane comms: the roster of chat panes open in the dashboard as
@@ -15167,14 +17735,6 @@ class Handler(BaseHTTPRequestHandler):
             # POST only: a GET can be fired by an <img> or a link in a model's
             # reply, and this launches whatever the path points at.
             self._json({"error": "use POST /open with a JSON body {\"path\": ...}"}, 405)
-
-        elif path.startswith("/offline/"):
-            import offline_archive
-            offline_archive.handle_http(self, path)
-
-        elif path.startswith("/maps/"):
-            import maps_offline
-            maps_offline.handle_http(self, path)
 
         elif path == "/file":
             # Serve a local file (currently images only) so the chat renderer can
@@ -15624,17 +18184,43 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": str(e)}, 500)
             return
 
+        # ── Background jobs (start / cancel / ack) ──
+        # Match the whole /jobs namespace so a bare `POST /jobs` gets a clear
+        # 404 from the dispatch below instead of falling through to a later handler.
+        if path == "/jobs" or path.startswith("/jobs/"):
+            parts = [p for p in path.strip("/").split("/") if p]
+            try:
+                if len(parts) == 2 and parts[1] == "start":
+                    try:
+                        jbody = json.loads(body) if body else {}
+                    except Exception:
+                        jbody = {}
+                    if not isinstance(jbody, dict):
+                        jbody = {}
+                    job = _bg_start(
+                        command=jbody.get("command", ""),
+                        label=jbody.get("label", ""),
+                        cwd=jbody.get("cwd", ""),
+                        shell=jbody.get("shell", ""),
+                        timeout=int(jbody.get("timeout") or 0),
+                        notify=jbody.get("notify", "raw"),
+                        notify_telegram=bool(jbody.get("notify_telegram")),
+                        pane=jbody.get("pane", ""),
+                        provider=jbody.get("provider", ""),
+                    )
+                    self._json({"ok": True, "job": _bg_public(job)})
+                elif len(parts) == 3 and parts[2] == "cancel":
+                    self._json({"ok": True, "message": _bg_cancel(parts[1])})
+                elif len(parts) == 3 and parts[2] == "ack":
+                    self._json({"ok": True, "acked": _bg_ack(parts[1])})
+                else:
+                    self._json({"error": "unknown jobs route"}, 404)
+            except Exception as e:
+                log.exception(f"/jobs error: {e}")
+                self._json({"error": str(e)}, 500)
+            return
+
         # ── Standing orders (create / update / delete / run) ──
-        if path.startswith("/offline/"):
-            import offline_archive
-            offline_archive.handle_http(self, path, body)
-            return
-
-        if path.startswith("/maps/"):
-            import maps_offline
-            maps_offline.handle_http(self, path, body)
-            return
-
         if path.startswith("/standing_orders"):
             try:
                 data = json.loads(body) if body else {}
@@ -16707,7 +19293,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(content, str):
                 self._json({"error": "content must be a string"}, 400); return
             target = Path.home() / ".claude" / "agents" / f"{oid}.md"
-            if not target.exists():
+            if oid == "data" and not target.exists():
+                # The main assistant's personality is the soul file the chat prompt reads.
+                target = HERMES_DIR / "SOUL.md"
+                target.parent.mkdir(parents=True, exist_ok=True)
+            elif not target.exists():
                 self._json({"error": f"unknown agent '{oid}'"}, 404); return
             try:
                 target.write_text(content, encoding="utf-8")
@@ -17416,6 +20006,20 @@ if __name__ == "__main__":
             print(f"Crew personalities seeded to {crew_agents_dir()}: {', '.join(_seeded)}")
     except Exception as _e:
         log.warning("[crew] startup seed failed: %s", _e)
+    try:
+        _backfilled = backfill_crew_models()
+        if _backfilled:
+            print(f"Crew model tier added to: {', '.join(_backfilled)}")
+    except Exception as _e:
+        log.warning("[crew] model backfill failed: %s", _e)
+    # Local-model briefing: every Captain without one gets the shipped template
+    # (no-clobber), so small local models carry a short memory instead of a digest.
+    try:
+        _briefed = _seed_local_briefing()
+        if _briefed:
+            print(f"Local-model briefing seeded for: {', '.join(_briefed)}")
+    except Exception as _e:
+        log.warning("[OLLAMA] local briefing seed failed: %s", _e)
 
     print(f"DATA Bridge Server online at http://localhost:{PORT}")
     print(f"Hermes directory: {HERMES_DIR}")
@@ -17423,6 +20027,16 @@ if __name__ == "__main__":
     print(f"Voice models pre-loading in background (idle-unload after {VOICE_IDLE_UNLOAD_SECONDS}s)")
     _warmup_voice_models()
     local_voice.start_idle_watcher(idle_seconds=VOICE_IDLE_UNLOAD_SECONDS)
+
+    # Osiris page: loopback pass-through so the dashboard can frame the live
+    # camera map at osirisai.live (the site sends X-Frame-Options). It binds
+    # 127.0.0.1 only and is never routed through the tunnel. Optional: a failure
+    # here is logged and never blocks boot.
+    try:
+        import osiris_proxy
+        osiris_proxy.start()
+    except Exception as e:
+        log.warning(f"Osiris proxy unavailable: {e}")
 
     # Keep Windows awake while Data is running so the tunnel + Telegram bot
     # remain reachable 24/7 even when the Captain isn't using the PC.
@@ -17451,6 +20065,13 @@ if __name__ == "__main__":
     _load_mail_provider()
     # Standing orders: load from disk, recompute next_run for each, start scheduler
     _load_standing_orders()
+    # Background jobs: restore the registry (a job that was running when the
+    # bridge died is marked orphaned and reported once) and sweep stale logs.
+    _bg_load()
+    _bg_sweep_logs()
+    # Turns that were mid-reply when the last bridge died: archive what they
+    # had streamed, marked as interrupted, so the work is not lost.
+    _recover_interrupted_turns()
     # Bundled skills: copy any new or updated DATA-core skill (for example the
     # Mac skills a self-update just delivered) into the live skill folders.
     # Retail installs only; it never overwrites a skill the user edited.

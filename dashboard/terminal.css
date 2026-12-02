@@ -234,52 +234,5 @@ body.theme-terminal ::-webkit-scrollbar { width: 8px; height: 8px; }
 body.theme-terminal ::-webkit-scrollbar-thumb { border-radius: 0; border: 2px solid var(--data-bg); }
 body.theme-terminal ::selection { background: var(--data-orange); color: var(--min-on-accent); }
 
-/* ═══════════════════════════════════════════════════════════
-   THEME CUSTOMIZER — Settings > Appearance (every theme)
-   ═══════════════════════════════════════════════════════════ */
-.theme-custom {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 8px 16px;
-  margin: 4px 0 12px;
-}
-.theme-custom-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 36px;
-  padding: 4px 8px;
-  border: 1px solid rgba(var(--accent-rgb), 0.18);
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--data-text);
-}
-.theme-custom-row > label { flex: 1 1 auto; min-width: 0; }
-.theme-custom-row.is-custom > label::after { content: ' *'; color: var(--data-orange); }
-.theme-custom-row input[type="color"] {
-  flex: 0 0 auto;
-  width: 28px; height: 22px;
-  padding: 0;
-  border: 1px solid rgba(var(--accent-rgb), 0.35);
-  border-radius: 2px;
-  background: none;
-  cursor: pointer;
-}
-.theme-custom-row input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
-.theme-custom-row input[type="color"]::-webkit-color-swatch { border: none; border-radius: 1px; }
-.theme-custom-row input.theme-custom-hex {
-  flex: 0 0 76px;
-  width: 76px;
-  padding: 3px 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-transform: lowercase;
-}
-.theme-custom-row select {
-  flex: 0 1 150px;
-  max-width: 150px;
-  padding: 3px 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
+/* The Settings theme customizer styles live in theme.css, so they load even
+   when a bridge started before this file was added does not serve it. */

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Antonio:wght@100;300;400;500;700&family=Share+Tech+Mono&family=Orbitron:wght@500;700;900&family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <script src="https://d3js.org/d3.v7.min.js"></script>
-  <link rel="stylesheet" href="theme.css?v=pane-reorder-20261030" />
+  <link rel="stylesheet" href="theme.css?v=customizer-20261201" />
   <link rel="stylesheet" href="event_horizon.css?v=1" />
   <script type="module" src="appearance.mjs?v=3"></script>
   <link rel="stylesheet" href="skill_search.css?v=1" />
@@ -17,12 +17,12 @@
   <link rel="stylesheet" href="remote_access.css?v=1" />
   <link rel="stylesheet" href="marketplace.css?v=preview-divider-20261029" />
   <link rel="stylesheet" href="forum.css?v=embedded-20261030" />
-  <link rel="stylesheet" href="offline_maps.css?v=1">
   <link rel="stylesheet" href="usage_meter.css?v=1">
   <link rel="stylesheet" href="pane_status.css?v=1">
   <link rel="stylesheet" href="crew-deck/host.css?v=1">
   <link rel="stylesheet" href="arcade/host.css?v=1">
   <link rel="stylesheet" href="terminal.css?v=1">
+  <link rel="stylesheet" href="osiris.css?v=1">
 </head>
 <body class="theme-minimal">
   <div id="app">
@@ -105,6 +105,9 @@
           </button>
           <button class="data-btn teal" data-nav-panel="arcade" data-sidebar-label="Arcade" onclick="showPanel('arcade')">
             ARCADE
+          </button>
+          <button class="data-btn teal" data-nav-panel="osiris" data-sidebar-label="Osiris" onclick="showPanel('osiris')">
+            OSIRIS
           </button>
           <button class="data-btn blue" onclick="showPanel('orders')">
             STANDING ORDERS
@@ -507,6 +510,21 @@
           <iframe id="arcade-frame" title="Void Patrol arcade game" allow="fullscreen" referrerpolicy="same-origin" hidden></iframe>
         </section>
 
+        <!-- PANEL: OSIRIS (live public camera map, framed through osiris_proxy.py) -->
+        <section class="panel osiris-panel" id="panel-osiris" aria-label="Osiris live camera map">
+          <div class="osiris-bar">
+            <span class="osiris-title">OSIRIS &middot; LIVE CAMERA FEEDS</span>
+            <span class="osiris-actions">
+              <button type="button" class="osiris-btn" id="osiris-reload" title="Reload the Osiris map">RELOAD</button>
+              <a class="osiris-btn" href="https://osirisai.live/" target="_blank" rel="noopener" title="Open Osiris in your browser">OPEN IN BROWSER</a>
+            </span>
+          </div>
+          <div class="osiris-loading" role="status">Open Osiris to load the live map.</div>
+          <iframe id="osiris-frame" title="Osiris live camera map"
+                  allow="fullscreen; autoplay; encrypted-media; picture-in-picture; geolocation"
+                  referrerpolicy="strict-origin-when-cross-origin" hidden></iframe>
+        </section>
+
         <div class="panel" id="panel-orders">
           <div class="panel-header">
             <div class="panel-title-bar">
@@ -811,7 +829,7 @@
               <p class="settings-sub">Choose what appears in the left sidebar. Changes apply immediately and are saved for this profile in this browser.</p>
               <fieldset class="settings-view-group">
                 <legend class="settings-h">Navigation</legend>
-                <p class="settings-sub">Your two core pages stay available. Enable Community Forum to browse discussions and join with your account. Maps and Offline Library start hidden; enable them here when needed. Optional pages can be hidden again at any time.</p>
+                <p class="settings-sub">Your two core pages stay available. Enable Community Forum to browse discussions and join with your account. Optional pages can be hidden again at any time.</p>
                 <div id="settings-view-navigation"></div>
               </fieldset>
               <fieldset class="settings-view-group">
@@ -1731,8 +1749,6 @@
   <script src="skill_library.js?v=1"></script>
   <script src="remote_access.js?v=1"></script>
   <script src="forum.js?v=embedded-20261030"></script>
-  <script src="offline_maps.js?v=sidebar-defaults-20261030"></script>
-  <script src="offline_archive.js?v=sidebar-defaults-20261030"></script>
   <script src="crew-deck/host.js?v=1"></script>
   <script src="arcade/host.js?v=dreadnought-1"></script>
 </body>
