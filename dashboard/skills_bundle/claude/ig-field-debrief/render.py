@@ -20,13 +20,34 @@ compositing hundreds of transparent vectors. Same pixels, ~15x faster paint
 (~120 ms for six pages). Costs a little file size (~1.5 MB) and text
 selectability, which is the right trade for a purely visual HUD artifact.
 
-Pure Playwright, no extra dependencies (no PyMuPDF / Pillow / img2pdf), so it
-runs on the droplet render-service venv as-is.
+Needs only `pip install playwright` plus an installed Chrome or Edge (no
+browser download). No PyMuPDF / Pillow / img2pdf.
 """
 import base64
 import sys
 import pathlib
-from playwright.sync_api import sync_playwright
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    raise SystemExit(
+        "render.py: Playwright is not installed. Run: pip install playwright "
+        "(no browser download needed: this script uses your installed Chrome or Edge).")
+
+
+def launch_browser(p):
+    """Use the machine's own Chrome or Edge first (no download), then fall back
+    to Playwright's bundled Chromium if the user has installed it."""
+    last = None
+    for kw in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+        try:
+            return p.chromium.launch(**kw)
+        except Exception as e:  # not installed: try the next one
+            last = e
+    raise SystemExit(
+        "render.py: no browser found. Install Google Chrome or Microsoft Edge, "
+        "or run: python -m playwright install chromium\n(" + str(last).splitlines()[0] + ")")
+
 
 work = pathlib.Path(sys.argv[1]).resolve()
 html_name = sys.argv[2] if len(sys.argv) > 2 else "debrief.html"
@@ -39,7 +60,7 @@ src = (work / html_name).as_uri()
 out = str(work / pdf_name)
 
 with sync_playwright() as p:
-    b = p.chromium.launch()
+    b = launch_browser(p)
 
     # 1) Load the real HUD HTML and screenshot each .page as a flat PNG.
     pg = b.new_page(viewport={"width": PAGE_W, "height": PAGE_H},

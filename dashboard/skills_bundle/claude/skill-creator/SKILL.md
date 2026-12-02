@@ -1,19 +1,33 @@
 ---
 name: skill-creator
-description: "Build new skills for the DATA system — both instruction-based skill files and hard-coded Python bridge tools."
-version: 1.0.0
+description: "Build new skills for the DATA system: both instruction-based skill files and hard-coded Python bridge tools."
+version: 1.1.0
 author: DATA
 created_by: agent
-platforms: [windows]
+platforms: [windows, darwin, linux]
 metadata:
   hermes:
     tags: [data, skills, tools, bridge, development, self-improvement]
-    related_skills: [hermes-agent]
 ---
 
-# Skill Creator — DATA System
+# Skill Creator: DATA System
 
-This skill teaches Data how to extend his own capabilities. There are two distinct types of skills with different scopes, complexity, and use cases. Always choose the right type before building.
+This skill teaches DATA how to extend its own capabilities. There are two distinct types of skills with different scope, complexity, and use cases. Choose the right type before building.
+
+## Where things live
+
+Your system prompt lists the real paths under "Your Own Source Files" and "How to Install New Skills". Use those exact paths. Do not guess. In general:
+
+| What | Location |
+|---|---|
+| DATA install folder | the folder that contains `dashboard/bridge_server.py` |
+| Bridge server (tools live here) | `<install folder>/dashboard/bridge_server.py` |
+| Claude Code style skills | `~/.claude/skills/<skill-name>/SKILL.md` (uppercase `SKILL.md`, flat folders) |
+| Hermes style skills | `<hermes dir>/skills/<category>/<skill-name>/skill.md` (lowercase `skill.md`, grouped by category) |
+
+Hermes dir: `%LOCALAPPDATA%\hermes` on Windows, `~/.local/share/hermes` on Mac and Linux, or whatever the `HERMES_DIR` environment variable says.
+
+`~` is the user's home folder (`%USERPROFILE%` on Windows). The `load_skill` tool finds a skill in either location by its plain name.
 
 ---
 
@@ -21,82 +35,53 @@ This skill teaches Data how to extend his own capabilities. There are two distin
 
 | | Type 1: Skill File | Type 2: Bridge Tool |
 |---|---|---|
-| **What it is** | Markdown instructions Data loads at runtime | Python function wired into the API loop |
-| **What it can do** | Guide complex multi-step workflows using existing tools | Adds a brand-new capability (new API, new system call, new hardware) |
-| **Requires restart** | No — appears on Skills tab refresh | Yes — bridge must restart to load new code |
-| **Complexity** | Write markdown | Write Python + wire into 3 places |
-| **Best for** | Research workflows, creative processes, domain procedures, step-by-step recipes | Web scraping a specific API, controlling new hardware, new file formats, anything the current tools cannot do at all |
+| **What it is** | Markdown instructions DATA loads at runtime | Python function wired into the tool loop |
+| **What it can do** | Guide multi-step workflows using existing tools | Add a brand-new capability (a new API, system call, or file format) |
+| **Requires restart** | No, picked up on the next request | Yes, the bridge must restart to load new code |
+| **Complexity** | Write markdown | Write Python and wire it into 3 places |
+| **Best for** | Research workflows, creative processes, domain procedures, step-by-step recipes | Anything the current tools cannot do at all |
 
-**Rule of thumb:** If you can accomplish the task using the current tools (terminal, execute_python, web_search, etc.) with good instructions, use Type 1. Only use Type 2 when a native function is genuinely necessary.
+**Rule of thumb:** If the task can be done with the current tools (`terminal`, `execute_python`, `web_search`, and so on) plus good instructions, use Type 1. Use Type 2 only when a native function is genuinely necessary.
 
 ---
 
-## Type 1 — Skill Instruction File
+## Type 1: Skill Instruction File
 
-### What it does
-
-A `.md` file that Data reads via the `load_skill` tool. It provides detailed workflows, templates, domain knowledge, and step-by-step procedures for complex recurring tasks. Data references it like a manual before executing the task.
-
-### File location
-
-```
-C:\Users\mixma\AppData\Local\hermes\skills\<category>\<skill-name>\SKILL.md
-```
-
-Categories that already exist: `autonomous-ai-agents`, `creative`, `data-system`
-
-Create a new category folder freely — use lowercase, hyphen-separated names.
+A markdown file DATA reads (via the `load_skill` tool, or automatically by Claude Code style brains) that holds a detailed workflow, templates, and domain knowledge for a recurring task.
 
 ### Template
 
 ```markdown
 ---
 name: your-skill-name
-description: "One sentence describing what this skill does."
+description: "One sentence describing what this skill does and when to use it."
 version: 1.0.0
 author: DATA
 created_by: agent
-platforms: [windows]
+platforms: [windows, darwin, linux]
 metadata:
   hermes:
     tags: [tag1, tag2, tag3]
 ---
 
-# Skill Name — Brief Title
+# Skill Name: Brief Title
 
 One paragraph explaining what this skill is for and when to use it.
-
----
 
 ## When to Use This Skill
 
 - Scenario 1
 - Scenario 2
 
----
-
 ## Step-by-Step Workflow
 
-### Step 1 — Do the first thing
+### Step 1: Do the first thing
 
 Explain what to do and why. Include exact commands, file paths, or API calls.
 
-```python
-# Example code if relevant
-result = some_function()
-```
-
-### Step 2 — Do the next thing
+### Step 2: Do the next thing
 
 Continue with specifics.
-
----
-
-## Templates
-
-Include any reusable templates, prompt templates, or file structures here.
-
----
 
 ## Common Issues and Fixes
 
@@ -104,241 +89,200 @@ Include any reusable templates, prompt templates, or file structures here.
 |---------|-------|-----|
 | Error message | Root cause | Solution |
 
----
-
 ## Notes and Caveats
 
-Anything Data should know that isn't obvious from the steps.
+Anything DATA should know that is not obvious from the steps.
 ```
 
 ### How to create it
 
-1. Decide on a category name and skill name
-2. Write the SKILL.md content — be specific. Vague instructions produce vague results.
-3. Save it:
-   ```
-   write_file(
-     path="C:/Users/mixma/AppData/Local/hermes/skills/<category>/<skill-name>/SKILL.md",
-     content="<full skill content>"
-   )
-   ```
-4. Verify it exists:
-   ```
-   list_directory(path="C:/Users/mixma/AppData/Local/hermes/skills/<category>/")
-   ```
-5. Test loading it:
-   ```
-   load_skill(skill_name="<skill-name>")
-   ```
-6. Switch to the Skills tab and click Refresh — it will appear immediately. No restart needed.
+1. Pick a skill name (`kebab-case`) and decide where it goes. Default to the Claude Code location: `~/.claude/skills/<skill-name>/SKILL.md`. Use the Hermes location (with a category folder, lowercase `skill.md`) only if the user wants the skill grouped by category.
+2. Write the content. Be specific. Vague instructions produce vague results.
+3. Save it with `write_file`, using the absolute path (expand `~` yourself; the file tools do not).
+4. Verify it exists with `list_directory` on the skill folder.
+5. Test it: `load_skill(skill_name="<skill-name>")` should return the text.
+6. Open the Skills page in the dashboard and refresh. The skill appears with no restart.
 
 ### What makes a good skill file
 
-- **Be specific about file paths.** Use exact Windows paths like `C:/Users/mixma/Documents/DATA/`.
-- **Include real examples.** Show actual commands, not pseudocode.
-- **Anticipate failure.** Include troubleshooting sections for the two or three most likely errors.
-- **Keep it scannable.** Data reads this in the middle of a task. Headers and tables beat prose.
+- **Use install-relative paths.** Say "the DATA install folder" or `~/...`, never a path that exists only on one machine. A skill that hardcodes `C:\Users\<name>\...` breaks on every other computer, and on Mac and Linux.
+- **Include real examples.** Show actual commands, not pseudocode. Give both a PowerShell and a Bash form if the skill runs shell commands.
+- **Anticipate failure.** Add a short troubleshooting table for the two or three most likely errors.
+- **Keep it scannable.** DATA reads this in the middle of a task. Headers and tables beat prose.
 - **One skill, one job.** Do not combine unrelated workflows into one file.
+- **No secrets.** Never put API keys, tokens, or personal data in a skill file.
 
 ---
 
-## Type 2 — Bridge Tool (Python)
+## Type 2: Bridge Tool (Python)
 
-### What it does
+Adds a new native tool function to `bridge_server.py`, the Python server that connects the dashboard to the models. New tools appear in the tool list and can be called like `web_search` or `terminal`.
 
-Adds a new native tool function to `bridge_server.py` — the Python server that connects the dashboard to the Claude API. New tools appear in the API tool list and Data can call them like any other tool (web_search, terminal, etc.).
-
-### Bridge file location
-
-```
-C:\Users\mixma\Documents\DATA\lcars-dashboard\bridge_server.py
-```
+**Before you start, tell the user two things:**
+- The bridge must restart to load the change.
+- `dashboard/bridge_server.py` is part of DATA's own code. A DATA self-update replaces files in `dashboard/`, so a hand-added tool can be overwritten by an update. Keep a copy of the added code (for example in a note or a file outside `dashboard/`) so it can be re-applied. If the capability can be done as a Type 1 skill that calls a standalone script, prefer that, because skills survive updates.
 
 ### Three places to edit
 
-Every new tool requires changes in exactly three places in `bridge_server.py`:
+Find each spot by searching the file, not by line number. Line numbers change with every release.
 
-**1. The `TOOLS` list** (around line 263) — declares the tool to the Claude API:
+**1. Declare the tool.** Find `TOOLS = [` and the `TOOLS.append({...})` blocks after it (search for `"name": "load_skill"` to see one). Add:
 
 ```python
-{
+TOOLS.append({
     "name": "your_tool_name",
-    "description": "Clear description of what this tool does. Claude reads this to decide when to use it.",
+    "description": "Clear description of what this tool does. The model reads this to decide when to use it.",
     "input_schema": {
         "type": "object",
         "properties": {
-            "param_one": {
-                "type": "string",
-                "description": "What this parameter is for"
-            },
-            "param_two": {
-                "type": "integer",
-                "description": "What this number means"
-            }
+            "param_one": {"type": "string", "description": "What this parameter is for"},
+            "param_two": {"type": "integer", "description": "What this number means"},
         },
-        "required": ["param_one"]   # only list truly required params
-    }
-},
+        "required": ["param_one"],   # only truly required params
+    },
+})
 ```
 
-**2. The tool executor function** (after line 407, before `TOOL_HANDLERS`) — the actual Python code:
+**2. Write the executor.** Put it above the `TOOL_HANDLERS = {` line (search for `def tool_load_skill` to see the style):
 
 ```python
 def tool_your_tool_name(param_one: str, param_two: int = 10) -> str:
     """Brief docstring."""
     try:
-        # Your implementation here
         result = do_something(param_one, param_two)
         return str(result)
     except Exception as e:
         return f"Error: {e}"
 ```
 
-Rules for executor functions:
-- Always return a string
-- Always wrap in try/except — a crash here kills the entire API call
-- Use `log.info(f"...")` for debug logging
-- Keep imports at the top of the file in the existing import block
+Rules for executors:
+- Always return a string.
+- Always wrap the body in try/except so one bad call cannot break the turn.
+- Log with `log.info(f"...")`.
+- Keep imports in the existing import block at the top of the file.
 
-**3. The `TOOL_HANDLERS` dict** (around line 657) — maps tool name to the function:
+**3. Register the handler.** Add one line inside the `TOOL_HANDLERS = {` dict (search for `"load_skill":` to see the style):
 
 ```python
 "your_tool_name": lambda inp: tool_your_tool_name(inp["param_one"], inp.get("param_two", 10)),
 ```
 
-Use `inp["key"]` for required params (raises KeyError if missing — good, fails fast).
-Use `inp.get("key", default)` for optional params.
+Use `inp["key"]` for required params and `inp.get("key", default)` for optional ones.
 
-### Full workflow for adding a bridge tool
+### Optional wiring
 
-1. Read the current bridge file:
-   ```
-   read_file(path="C:/Users/mixma/Documents/DATA/lcars-dashboard/bridge_server.py")
-   ```
+| If the tool... | Also edit |
+|---|---|
+| only reads data and changes nothing | add its name to `_READ_ONLY_TOOLS` so the auto-router knows a turn that uses it is still read-only |
+| must be available to small local models | add it to `OLLAMA_CORE_TOOLS` (keep that set small) |
+| should show a friendly status line | add it to the activity-label dict that contains `"load_skill": "Loading skill"` |
+| should have a card on the Skills page | add it to `TOOL_META` inside the `/skills` endpoint |
 
-2. Find the three insertion points by searching for:
-   - `"load_skill"` — add your TOOLS entry after this one
-   - `def tool_load_skill` — add your function after this one  
-   - `"load_skill": lambda` — add your TOOL_HANDLERS entry after this one
+A tool that writes files, runs commands, or touches the network must NOT go in `_READ_ONLY_TOOLS`.
 
-3. Write the updated file back with write_file.
+### Workflow
 
-4. Tell the Captain: "I have added the tool. The bridge needs to be restarted for it to activate. Please restart using launch_data.bat."
+1. Read the relevant parts of `bridge_server.py` with `read_file` or a search. Do not rewrite the whole file with `write_file`; make small targeted edits.
+2. Make the three edits (plus any optional ones).
+3. Check the file still compiles: `python -m py_compile <path to bridge_server.py>` (use `python3` on Mac and Linux).
+4. Tell the user the bridge needs a restart and how to do it (close and reopen DATA, or run the launcher in the install folder).
+5. After the restart, the tool shows up in the Skills page automatically.
 
-5. After restart, the new tool appears automatically in the Skills tab.
+### Python packages
 
-### Importing new Python packages
-
-If the new tool needs a package not already imported, add the import near the top of `bridge_server.py` in the existing import block. If the package is not in the standard library, check if it is installed first:
+Check for a package before importing it:
 
 ```
-terminal(command="C:/Users/mixma/AppData/Local/Python/bin/python.exe -c \"import package_name; print('ok')\"")
+python -c "import package_name; print('ok')"
 ```
 
-If it is not installed:
+If it is missing, install it into the same Python that runs the bridge:
+
 ```
-terminal(command="C:/Users/mixma/AppData/Local/Python/bin/python.exe -m pip install package_name")
+python -m pip install package_name
 ```
 
-### Current imports already available (no install needed)
-
-`json`, `os`, `re`, `sys`, `time`, `datetime`, `pathlib.Path`, `subprocess`, `urllib`, `socket`, `threading`, `logging`, `tempfile`, `shutil`, `html` (as html_module), `anthropic`, `pyperclip`, `PIL` (Pillow)
+Use `python3` where `python` is not the right command. The bridge uses mostly the standard library; do not add a heavy dependency for something small.
 
 ---
 
 ## Naming Conventions
 
-- Tool function names: `tool_snake_case` → e.g., `tool_send_email`, `tool_get_weather`
-- Tool API names (in TOOLS list): `snake_case` → e.g., `send_email`, `get_weather`
-- Skill file names: `kebab-case` → e.g., `email-digest`, `weather-monitor`
-- Category names: `kebab-case` → e.g., `communication`, `data-system`
-- Keep tool names short — they appear in logs and the Skills panel
-
----
+- Tool function names: `tool_snake_case`, e.g. `tool_send_email`
+- Tool API names (in `TOOLS`): `snake_case`, e.g. `send_email`
+- Skill folder names: `kebab-case`, e.g. `email-digest`
+- Category names (Hermes layout): `kebab-case`, e.g. `communication`
+- Keep tool names short. They appear in logs and the Skills page.
 
 ## After Creating Any Skill
 
-1. Use `load_skill(skill_name="skill-name")` to verify it loads correctly
-2. Test it on a simple case before using it in a complex workflow
-3. Use `remember()` to note what the skill does and when to use it, so future sessions know it exists
-4. If it is useful enough to share, the skill file is already in the right format for the Hermes skills hub
+1. Run `load_skill` on it to verify it loads.
+2. Test it on a simple case before using it in a complex workflow.
+3. Use `remember()` to note what the skill does and when to use it, so future sessions know it exists.
+4. Run the `sentinel-security-review` skill on anything that installs software, opens a network listener, or touches credentials.
 
 ---
 
-## Example: Creating a Complete Type 1 Skill
+## Example: a complete Type 1 skill
 
-Goal: Create a skill for summarizing YouTube videos.
+Goal: summarize YouTube videos from their captions.
 
-```
-write_file(
-  path="C:/Users/mixma/AppData/Local/hermes/skills/media/youtube-summarizer/SKILL.md",
-  content="""---
+Save as `~/.claude/skills/youtube-summarizer/SKILL.md`:
+
+```markdown
+---
 name: youtube-summarizer
-description: "Extract and summarize content from YouTube videos using transcript APIs."
+description: "Summarize a YouTube video from its captions."
 version: 1.0.0
 author: DATA
 created_by: agent
-platforms: [windows]
-metadata:
-  hermes:
-    tags: [youtube, video, summary, media]
+platforms: [windows, darwin, linux]
 ---
 
 # YouTube Summarizer
 
-Summarize any YouTube video by extracting its transcript and applying structured analysis.
-
 ## Workflow
 
-### Step 1 — Get the transcript
+### Step 1: Get the transcript
 
-Use youtube-transcript-api via execute_python:
+Install once if needed: `python -m pip install youtube-transcript-api`
 
-\`\`\`python
-from youtube_transcript_api import YouTubeTranscriptApi
-video_id = "VIDEO_ID_HERE"
-transcript = YouTubeTranscriptApi.get_transcript(video_id)
-text = " ".join([entry["text"] for entry in transcript])
-print(text[:5000])
-\`\`\`
+Then run with `execute_python`:
 
-### Step 2 — Summarize
+    from youtube_transcript_api import YouTubeTranscriptApi
+    video_id = "VIDEO_ID_HERE"
+    entries = YouTubeTranscriptApi().fetch(video_id)
+    text = " ".join(e.text for e in entries)
+    print(text[:5000])
 
-With the transcript in hand, produce:
-- 3-sentence overview
-- Key points as a bullet list
-- Notable quotes (if any)
-- Recommended follow-up questions
+### Step 2: Summarize
+
+Produce a 3-sentence overview, key points as bullets, notable quotes, and follow-up questions.
 
 ## Notes
 
-- video_id is the part after ?v= in the URL
-- Some videos have no transcript — if so, notify the Captain
-- Install if needed: pip install youtube-transcript-api
-"""
-)
+- `video_id` is the part after `?v=` in the URL.
+- Some videos have no captions. If so, tell the user and stop.
 ```
 
----
+## Example: a complete Type 2 tool (get_weather)
 
-## Example: Adding a Type 2 Tool (get_weather)
+`TOOLS` entry:
 
-Add this to TOOLS list:
 ```python
-{
+TOOLS.append({
     "name": "get_weather",
-    "description": "Get current weather and forecast for any city.",
+    "description": "Get current weather for any city.",
     "input_schema": {
         "type": "object",
-        "properties": {
-            "city": {"type": "string", "description": "City name, e.g. 'New York' or 'London'"}
-        },
-        "required": ["city"]
-    }
-},
+        "properties": {"city": {"type": "string", "description": "City name, e.g. 'New York' or 'London'"}},
+        "required": ["city"],
+    },
+})
 ```
 
-Add this function (uses only stdlib — no install needed):
+Executor (standard library only, no install needed):
+
 ```python
 def tool_get_weather(city: str) -> str:
     try:
@@ -350,20 +294,17 @@ def tool_get_weather(city: str) -> str:
         curr = data["current_condition"][0]
         return (
             f"Weather in {city}: {curr['weatherDesc'][0]['value']}, "
-            f"{curr['temp_C']}°C / {curr['temp_F']}°F, "
-            f"humidity {curr['humidity']}%, "
-            f"wind {curr['windspeedKmph']} km/h"
+            f"{curr['temp_C']} C / {curr['temp_F']} F, "
+            f"humidity {curr['humidity']}%, wind {curr['windspeedKmph']} km/h"
         )
     except Exception as e:
         return f"Weather error: {e}"
 ```
 
-Add to TOOL_HANDLERS:
+Handler line:
+
 ```python
 "get_weather": lambda inp: tool_get_weather(inp["city"]),
 ```
 
-Add to TOOL_META in the /skills endpoint:
-```python
-"get_weather": {"category": "INTELLIGENCE & RESEARCH", "icon": "🌤️", "desc": "Current weather for any city"},
-```
+It only reads public data, so it can also go in `_READ_ONLY_TOOLS`.

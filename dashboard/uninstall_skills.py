@@ -123,7 +123,8 @@ def main() -> int:
 
     stats = {"removed": 0, "absent": 0, "kept": []}
 
-    for name in man.get("claude", []):
+    for ent in man.get("claude", []):
+        name = ent if isinstance(ent, str) else ent["name"]
         _remove(name, BUNDLE_DIR / "claude" / name,
                 CLAUDE_SKILLS_DIR / name, f"claude/{name}", stats)
 

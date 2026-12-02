@@ -37,26 +37,30 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import TYPE_CHECKING, Iterator, Tuple
 
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser, BrowserContext, Page
+
+# Playwright is optional at import time: DATA does not bundle it, and `status`
+# needs only the standard library. Commands that drive pages call
+# _require_playwright(), which explains how to install it.
 try:
-    from playwright.sync_api import (
-        Browser,
-        BrowserContext,
-        Page,
-        sync_playwright,
-    )
+    from playwright.sync_api import sync_playwright
 except ImportError:
-    print(
-        "[chrome_cdp] ERROR: Playwright not installed. Run:\n"
-        "  pip install playwright\n"
-        "  playwright install chromium",
-        file=sys.stderr,
-    )
-    raise
+    sync_playwright = None
+
+
+def _require_playwright() -> None:
+    if sync_playwright is None:
+        raise RuntimeError(
+            "Playwright is not installed. Run:\n"
+            f"  \"{sys.executable}\" -m pip install playwright\n"
+            "No browser download is needed: this attaches to your installed Chrome."
+        )
 
 DEBUG_PORT = 9222
-CDP_URL = f"http://localhost:{DEBUG_PORT}"
+CDP_URL = f"http://127.0.0.1:{DEBUG_PORT}"  # IPv4: Chrome binds 127.0.0.1 only; "localhost" can resolve to ::1 and be refused
 
 # Install root — resolved at runtime so this works for ANY user on ANY machine.
 # The launcher and this helper both live inside the DATA install; state dirs
@@ -66,9 +70,25 @@ _DATA_ROOT = Path(
     os.environ.get("DATA_HOME") or (Path(__file__).resolve().parents[1])
 )
 _LAUNCHER = _DATA_ROOT / "chrome_debug_launch.bat"
+_PROFILE_DIR = _DATA_ROOT / "chrome-debug-profile"
 
 # Default output directory for screenshots / dumps
 DEFAULT_OUT_DIR = _DATA_ROOT / "chrome-cdp-output"
+
+
+def _start_hint() -> str:
+    """How to start debug Chrome on this OS (the .bat launcher is Windows-only)."""
+    if os.name == "nt":
+        return f"  {_LAUNCHER}"
+    if sys.platform == "darwin":
+        return (
+            f'  open -na "Google Chrome" --args --remote-debugging-port={DEBUG_PORT} '
+            f'--user-data-dir="{_PROFILE_DIR}" --no-first-run --no-default-browser-check'
+        )
+    return (
+        f'  google-chrome --remote-debugging-port={DEBUG_PORT} '
+        f'--user-data-dir="{_PROFILE_DIR}" --no-first-run --no-default-browser-check &'
+    )
 
 
 def is_debug_chrome_running() -> bool:
@@ -93,10 +113,11 @@ def attach() -> Iterator[Tuple[Browser, BrowserContext, Page]]:
     """
     if not is_debug_chrome_running():
         raise RuntimeError(
-            "Debug Chrome is not running on port 9222.\n"
+            f"Debug Chrome is not running on port {DEBUG_PORT}.\n"
             "Start it with:\n"
-            f"  {_LAUNCHER}"
+            f"{_start_hint()}"
         )
+    _require_playwright()
 
     pw = sync_playwright().start()
     try:
@@ -133,8 +154,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
     running = is_debug_chrome_running()
     if not running:
         print(
-            "[chrome_cdp] Debug Chrome is NOT running.\n"
-            f"  Start it: {_LAUNCHER}"
+            "[chrome_cdp] Debug Chrome is NOT running. Start it with:\n"
+            f"{_start_hint()}"
         )
         return 1
 
@@ -188,8 +209,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def cmd_open(args: argparse.Namespace) -> int:
     # Open a new tab and leave it open — useful for handing off to the Captain.
     if not is_debug_chrome_running():
-        print("[chrome_cdp] Debug Chrome not running.", file=sys.stderr)
+        print(f"[chrome_cdp] Debug Chrome not running. Start it with:\n{_start_hint()}",
+              file=sys.stderr)
         return 1
+    _require_playwright()
     pw = sync_playwright().start()
     try:
         browser = pw.chromium.connect_over_cdp(CDP_URL)
@@ -229,7 +252,11 @@ def main() -> int:
     sp.set_defaults(func=cmd_open)
 
     args = ap.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except RuntimeError as exc:
+        print(f"[chrome_cdp] {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -200,7 +200,7 @@ def _dir_stats(d: Path) -> tuple:
 
 def main() -> int:
     core = json.loads(BUNDLE_MANIFEST.read_text(encoding="utf-8"))
-    core_claude = set(core.get("claude", []))
+    core_claude = {e if isinstance(e, str) else e["name"] for e in core.get("claude", [])}
     core_hermes = {e["name"] for e in core.get("hermes", [])}
 
     entries, problems = [], []
