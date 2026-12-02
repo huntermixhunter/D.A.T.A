@@ -35,6 +35,11 @@ Salvage and high scores save locally for each dashboard profile. Leaving the
 panel pauses the game.
 See `dashboard/ARCADE.md` for controls, progression, and local preview instructions.
 
+**Osiris** shows a live map of public camera feeds from around the world inside
+the dashboard. It needs an internet connection and loads on demand when you open
+the page. Use Reload to refresh the map or Open in Browser to view it in a tab.
+It works on the computer running DATA; it is not offered over remote access.
+
 **Settings > Remote Access** guides you through using DATA from your phone.
 Choose the full dashboard over a private Tailscale connection, a Telegram bot
 paired to your account, or both. DATA can keep running after you close the

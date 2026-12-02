@@ -208,7 +208,11 @@ const SidebarView = (() => {
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey()) || '{}');
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
-      return Object.fromEntries(Object.entries(saved).filter(([, value]) => typeof value === 'boolean'));
+      // Pages that no longer exist (Maps, Offline Library) are dropped so an
+      // old saved choice can never affect the sidebar or Settings > View.
+      const removed = new Set(['nav:maps', 'nav:offline']);
+      return Object.fromEntries(Object.entries(saved).filter(([key, value]) =>
+        typeof value === 'boolean' && !removed.has(key)));
     } catch (_) { return {}; }
   }
 
@@ -789,11 +793,50 @@ async function openCrewTarget(target) {
 window.openCrewTarget = openCrewTarget;
 window.getArcadeProfile = () => _activeCaptain;
 
+// Osiris page: frames https://osirisai.live through the loopback relay in
+// osiris_proxy.py (the site refuses to be framed directly). The relay only
+// exists on this computer, so remote sessions get the open-in-browser link.
+window.OsirisHost = (() => {
+  const OSIRIS_PORT = 7792;
+  const OSIRIS_URL = `http://osiris.localhost:${OSIRIS_PORT}/`;
+  const panel = document.getElementById('panel-osiris');
+  const frame = document.getElementById('osiris-frame');
+  if (!panel || !frame) return null;
+  const status = panel.querySelector('.osiris-loading');
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  let loading = false;
+  const say = text => { status.textContent = text; status.hidden = false; frame.hidden = true; };
+  frame.addEventListener('load', () => {
+    if (!frame.getAttribute('src')) return;
+    loading = false; status.hidden = true; frame.hidden = false;
+  });
+  async function load(force) {
+    if (!local) { say('The Osiris relay runs on the home computer only. Use OPEN IN BROWSER to view the live map.'); return; }
+    if (loading || (frame.getAttribute('src') && !force)) return;
+    loading = true;
+    say('Connecting to the Osiris live map...');
+    try {
+      // Opaque no-cors probe: resolves when the relay answers, rejects when the port is closed.
+      await fetch(`${OSIRIS_URL}favicon.ico`, { mode: 'no-cors', cache: 'no-store' });
+    } catch (e) {
+      loading = false;
+      say('The Osiris relay is offline. It starts with the bridge, so a bridge restart brings it up. OPEN IN BROWSER works in the meantime.');
+      return;
+    }
+    frame.src = OSIRIS_URL;
+  }
+  document.getElementById('osiris-reload')?.addEventListener('click', () => {
+    frame.removeAttribute('src'); loading = false; load(true);
+  });
+  return { show: name => { if (name === 'osiris') load(false); } };
+})();
+
 function showPanel(name) {
   const panel = document.getElementById(`panel-${name}`);
-  if (!panel || (['forum', 'maps', 'offline'].includes(name) && !SidebarView.visible(name))) return;
+  if (!panel || (name === 'forum' && !SidebarView.visible(name))) return;
   window.CrewDeckHost?.show(name);
   window.ArcadeHost?.show(name);
+  window.OsirisHost?.show(name);
   playDataSound('confirm');
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
 
@@ -10241,6 +10284,148 @@ function _resolvePaneTarget(paneKey) {
   return null;
 }
 
+// ── Background jobs: the automatic report-back ───────────────────────
+// A long command the bridge started on the assistant's behalf (installer,
+// build, test run, scrape) has exited. The bridge pushes a `job_finished` UI
+// event, and also keeps the report as "pending" on disk until the dashboard
+// acknowledges it, so a tab that was closed or reloading when the job ended
+// still gets told. Each report renders once, in the chat window that started
+// the job, and is acknowledged only after it is actually shown.
+
+// Return false when the owning window is unavailable or ambiguous, so the
+// report stays pending instead of landing in another conversation.
+function _postToPane(paneKey, text) {
+  const live = _resolvePaneTarget(paneKey);
+  if (!live) return false;
+  if (live.isMain) appendMessage('data', text);
+  else appendMessageToPane(live.winEl, 'data', text, live.ws?.crew);
+  globalThis.PaneStatus?.pushed(globalThis.PaneStatus.keyForBridgePane(paneKey));
+  return true;
+}
+
+function _fmtDuration(secs) {
+  secs = Math.max(0, Math.round(Number(secs) || 0));
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60), s = secs % 60;
+  if (m < 60) return s ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+// Desktop notification so the Captain is told even with the tab in the
+// background. Silently no-ops if permission was never granted.
+function _notifyDesktop(title, body, tag) {
+  try {
+    if (!('Notification' in window)) return;
+    // `tag` lets the OS collapse duplicates the way _seenJobReports collapses
+    // chat bubbles, so a replayed report cannot stack a second toast.
+    const opts = { body, icon: 'favicon.ico' };
+    if (tag) opts.tag = tag;
+    if (Notification.permission === 'granted') {
+      new Notification(title, opts);
+    } else if (Notification.permission !== 'denied') {
+      Notification.requestPermission().then(perm => {
+        if (perm === 'granted') new Notification(title, opts);
+      });
+    }
+  } catch (e) { /* notifications unavailable; the chat message still landed */ }
+}
+
+const _seenJobReports = new Set();
+const _unroutedJobReports = new Set();
+function _renderJobFinished(p) {
+  if (!p || !p.id) return false;
+  // A report reaches us by two channels: the live push, and the /jobs/pending
+  // replay for when this tab was closed. Render once, then tell the bridge it
+  // was delivered so the replay channel does not repeat it on the next load.
+  if (_seenJobReports.has(p.id)) return false;
+  const ok       = p.status === 'ok';
+  const orphaned = p.status === 'orphaned';
+  const icon = ok ? '✅'
+             : p.status === 'cancelled' ? '⏹'
+             : orphaned ? '⚠️' : '❌';
+  const label = p.label || p.id;
+  const out   = (p.stdout || '').trim();
+  const err   = (p.stderr || '').trim();
+
+  // An orphaned job was still running when the bridge restarted, so its exit
+  // code and duration are genuinely unknown. Printing "exit null, 0s" would
+  // read like a zero-second failure, which is actively misleading.
+  let head, metaBits = [`\`${p.status}\``];
+  if (orphaned) {
+    head = `${icon} **Background job interrupted: ${label}**`;
+    metaBits.push('outcome unknown, the bridge restarted while it was running');
+  } else {
+    head = `${icon} **Background job finished: ${label}**`;
+    if (p.exit_code !== null && p.exit_code !== undefined) metaBits.push(`exit ${p.exit_code}`);
+    if (p.duration !== null && p.duration !== undefined) metaBits.push(_fmtDuration(p.duration));
+  }
+
+  // Fence commands and output in a run of backticks longer than any inside
+  // them, so content containing ``` cannot break out of the code block.
+  const fence = (s) => {
+    const longest = Math.max(0, ...String(s).match(/`+/g)?.map(m => m.length) || [0]);
+    const bars = '`'.repeat(Math.max(3, longest + 1));
+    return `${bars}\n${s}\n${bars}`;
+  };
+
+  let body = `${head}\n\n${metaBits.join(' · ')}\n\n${fence(p.command || '')}\n`;
+  if (out) body += `\n**Output**\n${fence(out.slice(-1800))}\n`;
+  if (err) body += `\n**Errors**\n${fence(err.slice(-1000))}\n`;
+  if (!out && !err) body += `\n(no output)\n`;
+  if (p.log_path) body += `\nFull log: \`${p.log_path}\``;
+  if (!_postToPane(p.pane, body)) {
+    if (!_unroutedJobReports.has(p.id)) {
+      _unroutedJobReports.add(p.id);
+      addLog(`Job report waiting for its original chat: ${label} (${p.id})`);
+      _notifyDesktop(`Job ${p.status}: ${label}`,
+        'The original chat is unavailable or ambiguous. The report is saved in background jobs.', p.id);
+    }
+    return false;
+  }
+  _unroutedJobReports.delete(p.id);
+  _seenJobReports.add(p.id);
+  // Acknowledge live and replayed reports only after successful delivery.
+  fetch(`${API_BASE}/jobs/${encodeURIComponent(p.id)}/ack`, { method: 'POST' })
+    .catch(() => { /* A failed acknowledgement leaves the durable report pending. */ });
+  addLog(`Job ${p.status}: ${label}`);
+  playDataSound(ok ? 'doorbell' : 'error');
+  _notifyDesktop(
+    ok ? `Job finished: ${label}`
+       : orphaned ? `Job interrupted: ${label}` : `Job FAILED: ${label}`,
+    (out || err || '').slice(0, 180) || metaBits.join(' · '),
+    p.id);
+  return true;
+}
+
+// Replay job reports the dashboard missed. UI events live in a short
+// in-memory queue on the bridge; if this tab was closed when a job finished,
+// the report would be lost. The bridge keeps finished jobs flagged
+// un-announced until their owner renders them, so ask on load and whenever
+// the tab returns to the foreground.
+async function _replayMissedJobReports() {
+  try {
+    const res = await fetch(`${API_BASE}/jobs/pending`);
+    if (!res.ok) return;
+    const { reports } = await res.json();
+    for (const r of (reports || [])) {
+      if (_renderJobFinished(r)) addLog(`Replayed missed job report: ${r.label || r.id}`);
+    }
+  } catch (e) { /* bridge offline; it will replay on the next load */ }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') _replayMissedJobReports();
+});
+
+// Catch up on anything that finished while this tab was away.
+setTimeout(_replayMissedJobReports, 2500);
+// Another dashboard tab can drain the live event first. Unacknowledged job
+// reports stay available until their owning pane actually renders them.
+setInterval(() => {
+  if (document.visibilityState === 'visible') _replayMissedJobReports();
+}, 15000);
+
 function _handleUiEvent(evt) {
   if (evt.type === 'spawn_workspaces') {
     if (!_resolvePaneTarget(evt.payload?.pane)) return;
@@ -10317,6 +10502,15 @@ function _handleUiEvent(evt) {
     _renderAskOptions(evt.payload || {});
   } else if (evt.type === 'pane_message') {
     _deliverPaneMessage(evt.payload || {});
+  } else if (evt.type === 'job_started') {
+    // Quiet: the Captain already saw the assistant say it started the job.
+    const p = evt.payload || {};
+    addLog(`Job started: ${p.label || p.id}`);
+  } else if (evt.type === 'job_finished') {
+    _renderJobFinished(evt.payload || {});
+  } else if (evt.type === 'job_narrated') {
+    const p = evt.payload || {};
+    if ((p.text || '').trim()) _postToPane(p.pane, p.text.trim());
   } else {
     addLog(`Unknown UI event: ${evt.type}`);
   }

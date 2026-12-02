@@ -39,6 +39,7 @@ views. You move between them from the left rail / view switcher.
 | **Memory banks** | Persistent per-user memory plus a searchable archive of every conversation across every pane. |
 | **Standing orders** | Cron-scheduled AI tasks — briefings, checks, refreshes that fire on their own. |
 | **Crew Deck** | Live crew activity, collaborative missions, saved repeatable orders, and conversation settings. |
+| **Osiris** | A live map of public camera feeds from around the world. Needs an internet connection and opens on demand; use Reload to refresh it or Open in Browser to view it in a tab. Runs on the computer hosting DATA only, not over remote access. |
 | **AI Connectors** | Pick the "brains." Scans your hardware, recommends and installs local models, and connects cloud providers (Claude / Codex / Gemini / Grok). Whatever you connect here is what the model menu offers. |
 | **Neural / Positronic Matrix** | A live node-graph of the system: skills, memory nodes, crew. The Memory Banks are a hub inside it. |
 | **System vitals** | Available RAM, battery charge, free disk space, and dashboard response time. Hover, focus, or tap a reading for its meaning and warning thresholds. |

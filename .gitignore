@@ -95,3 +95,8 @@ dashboard/.skill_library_backups/
 # Private design transcripts (kept in the private repo only)
 dashboard/docs/DESIGN_*conversation*.md
 cli_resume_state.json
+
+# Background jobs: registry and per-job output logs (per install, runtime only)
+job_logs/
+background_jobs.json
+background_jobs.json.tmp
