@@ -22,12 +22,16 @@ It has browser play on GitHub Pages and Windows, Mac, and Linux desktop builds. 
    front of them. Destroy all six to expose the core, then destroy the core.
    The core hatch also cycles open every few seconds: one shot into the open
    core destroys the whole station at once for a 1,500-point direct hit.
-3. Destroy every station to clear the sector, then install one of three system
-   upgrades. The ship receives 25 hull repair, full shields, full boost, and more
+3. Destroy every station to clear the sector. The refit bay opens: spend banked
+   salvage on permanent systems, then install one of three free system upgrades
+   to jump. The ship receives 25 hull repair, full shields, full boost, and more
    pulse charges before the next sector.
 4. Every fifth sector is a dreadnought fight instead of stations. See below.
-5. Collect salvage cogs and repair drops. Spend banked salvage on permanent hull,
-   shield, engine, and weapons upgrades in the hangar between runs.
+5. Collect salvage cogs, repair drops, and the occasional rare cache. Salvage
+   buys permanent systems in the refit bay between sectors, after a loss, and in
+   the hangar between runs.
+6. Losing the ship does not end the run. It flies the same sector again from its
+   start. Sectors never run out, so a run goes as far as you can take it.
 
 Pressure rises the longer you stay in a sector. Condition moves from GREEN to
 YELLOW after 50 seconds and to RED after 100, with more frequent formation
@@ -90,14 +94,78 @@ A status bar under the objective shows battery strength (the shield) and hull.
 The radar marks the dreadnought with a pink diamond, and an edge arrow labeled
 BOSS points to it when it is off screen.
 
+## Refit bay
+
+The refit bay appears on the sector-clear screen and on the ship-lost screen, so
+salvage never waits for the end of a run. It sells the same five permanent systems
+as the hangar at the same prices: Hull plating, Shield reactor, Drive tuning,
+Weapons control, and Focusing lenses (+25% cannon damage per level, up to four
+levels). A system bought here installs at once (extra hull is added to the
+current hull) and stays for every future run. After a clear the bay also offers
+Field repair, a full hull for 40 salvage plus 12 per sector. The wallet shown is
+banked salvage, which already includes the run's earnings.
+
+Buy first, then choose: picking one of the three free upgrade cards jumps to the
+next sector. The stick or arrow keys walk every control in order (refits, livery,
+then the cards), and A presses the focused one.
+
+## Losing the ship and saved runs
+
+When the ship is lost, the run goes back to the start of the sector it reached.
+Installed upgrades, hangar systems, salvage, and rare drops are kept. The score
+returns to its value at the start of the sector, so a retry cannot farm points,
+and the ship launches with a full hull, full shields, and the pulse charges it
+had then. The ship-lost screen shows the score, sector, run salvage, and the
+number of losses, offers the refit bay and livery, and has two actions: Retry
+Sector (Enter, or A on a gamepad) and End Run (B on a gamepad), which banks the
+run and opens the hangar.
+
+There is no last sector. Escalation keeps rising, so the furthest sector is the
+measure of a run. Late dreadnoughts cap their plasma rings at 40 bolts so the
+gaps stay wide enough to fly through.
+
+Each sector start saves a checkpoint of the run. After a reload, a closed tab, or
+a restart, the title screen offers Continue (sector and difficulty shown) ahead
+of New Run; Continue resumes at the start of that sector with every upgrade, at
+the difficulty the run began with. New Run starts over at sector 1 and replaces
+the saved run. Enter and gamepad A continue a saved run unless a difficulty
+level has focus, which starts a new run at that level. End Run clears the save.
+
+## Rare drops and livery
+
+Destroyed fighters sometimes leave a rare cache: a spinning crystal in its rarity
+color (blue rare, violet epic, gold legendary) with a beacon on the radar. A
+fighter drops one 1.2% of the time, a gunship 2%, and a formation leader 5%. A
+destroyed dreadnought drops one 80% of the time, with better odds of epic and
+legendary finds. Fly into a cache to recover it; it lasts 45 seconds. Caches
+still drifting when a sector clears are recovered automatically, including the
+dreadnought's. A cache never holds something already found.
+
+Each cache unlocks one livery item for good:
+
+- Hull paints: Cobalt, Ember, Jade, and Rose (rare); Amethyst, Gold leaf, and
+  Obsidian (epic); Prism (legendary), which cycles through the spectrum.
+- Engine trails: Plasma green, Solar gold, and Inferno (rare); Nebula violet,
+  Rose, and White hot (epic); Rainbow (legendary).
+
+Every ship now leaves a jet stream behind its main engine, brighter while
+boosting. The stock livery is the factory finish with an Ion blue trail. An
+equipped trail also colors the engine flames. Equip finds in the hangar's Livery
+panel, which previews the ship, or in the refit bay between sectors and after a
+loss. Undiscovered items show as dashed, locked swatches in their rarity color,
+and new finds carry a dot until equipped. The clear screen names any find
+recovered that sector, and a mid-flight pickup gets a callout.
+
 ## Lasers and view
 
-The cannons fire red lasers at the start of every run. Installing Heavy rounds,
-the upgrade that raises the damage of every shot, switches them to blue lasers
-with a callout. Overclocked cannons (fire rate) and Split shot (extra shots) do
-not change the color, at any level. The Heavy rounds card says so on the upgrade
-screen while the lasers are still red, and the weapons panel names the current
-lasers and takes their color. Permanent hangar upgrades do not change the color.
+The cannons fire red lasers until each shot deals at least double the stock
+damage; then they switch to blue lasers with a callout. Heavy rounds (one extra
+damage per level) reaches that at its first level. Focusing lenses, the permanent
+damage system, reach it at level four, so a fully focused ship launches blue.
+Overclocked cannons and Weapons control (fire rate) and Split shot (extra shots)
+never change the color. Any upgrade card or refit that would make the switch says
+so while the lasers are still red, and the weapons panel names the current
+lasers and takes their color.
 
 The camera shows about 2,000 world units across a widescreen playfield, 25%
 further than before. Fighters and dreadnoughts still arrive from beyond the edge
@@ -117,9 +185,9 @@ of the ship at full boost with every engine upgrade.
 | P or Escape | Pause or resume |
 | F or the Fullscreen button | Toggle fullscreen, including inside the dashboard. In fullscreen, Escape exits fullscreen and pauses the run |
 | M | Toggle sound effects and arcade voice callouts, on by default |
-| Enter | Launch from the title or game-over screen, including while a difficulty level has focus |
+| Enter | On the title, continue a saved run or launch a new one; with a difficulty level focused, launch a new run at that level. On the ship-lost screen, retry the sector |
 | Click a level, or arrow keys, Home, and End | Choose the difficulty on the title screen |
-| Gamepad | Left stick or D-pad steers, A or RB fires, B or RT boosts, X or Y pulses, Start pauses. A or Start launches and resumes. On the title screen, left and right choose the difficulty; on the game-over screen, B returns to the title. On the upgrade screen the stick picks a card and A installs it |
+| Gamepad | Left stick or D-pad steers, A or RB fires, B or RT boosts, X or Y pulses, Start pauses. A or Start launches and resumes. On the title screen, left and right choose the difficulty and A continues a saved run or launches. On the clear and ship-lost screens the stick walks the refits, livery, and cards, and A presses the focused one (Retry by default after a loss); B on the ship-lost screen ends the run and returns to the title |
 | Touch | Virtual stick steers; hold FIRE and BOOST; tap PULSE |
 
 Steering eases into the requested heading and keeps a little flight momentum.
@@ -137,9 +205,9 @@ a buffered press is consumed during the hold and cannot replay after release.
 Leaving the Arcade panel, switching browser tabs, or moving focus to another
 window pauses a run. Returning requires an explicit Resume. Hidden panels stop
 the animation loop and suspend game audio. Profile switches unload the old game.
-End Run and Bank Salvage opens the hangar without losing earned salvage. Damage
-smoke stops once the ship is lost, so the game-over screen stops redrawing when
-the last effects fade.
+End Run and Bank Salvage opens the hangar without losing earned salvage and
+clears the saved run. Damage smoke stops once the ship is lost, so the ship-lost
+screen stops redrawing when the last effects fade.
 
 ## Sound effects
 
@@ -177,7 +245,8 @@ Apache-2.0 license. No third-party sound recordings are distributed.
 ## Progress
 
 Permanent hangar levels, banked salvage, highest score, furthest sector, run
-count, highest cleared sector, chosen difficulty, and the sound preference are stored in browser localStorage. The key is
+count, highest cleared sector, chosen difficulty, the sound preference, rare finds
+and the equipped livery, and the saved run checkpoint are stored in browser localStorage. The key is
 `data-void-patrol-v1:<dashboard-profile>`. Dashboard profiles have separate
 progress. The standalone `/arcade/` page uses the separate `solo` key. Other
 browsers and devices do not share these records.
@@ -191,8 +260,9 @@ for the current visit. Inside the dashboard the arcade's top bar compacts sooner
 because dashboard themes use wider type.
 
 Progress banks on sector completion, death, pause, page exit, and at five-second
-intervals during a run. Every write starts from the saved record, so two open
-tabs on one profile keep each other's salvage and purchases. A running flight itself is not saved across reloads.
+intervals during a run. Rare finds save the moment they are recovered, and the
+run checkpoint saves as each sector starts. Every write starts from the saved record, so two open
+tabs on one profile keep each other's salvage and purchases. A flight in progress resumes from its last sector start, not mid-sector.
 If browser storage is blocked, the game remains playable and displays a notice
 that progress is limited to the current visit. A corrupt record starts a fresh
 hangar; numeric fields and upgrade levels are bounded before use.
@@ -302,3 +372,12 @@ that stops after death so the game-over screen stops redrawing, gamepad B from
 game over to the title, one cached battery gradient instead of one per frame, and
 pulse feedback that shows through dreadnought callouts. All 31 simulation tests
 and every browser check passed with no game JavaScript errors.
+
+Refit and endless-run checkpoint, 2026-12-03: salvage is spent between sectors and
+after a loss in the refit bay; a lost ship retries its sector instead of ending
+the run; runs continue after a reload; fighters and dreadnoughts drop hull paints
+and engine trails; every ship leaves a jet stream; and blue lasers follow shot
+damage, with Focusing lenses added as a fifth hangar system. All 31 simulation
+tests passed with the laser, retry, saved-run, livery-cleaning, and dreadnought
+drop assertions folded into the existing tests. Screens were checked at 1440px,
+390px, and 320px.

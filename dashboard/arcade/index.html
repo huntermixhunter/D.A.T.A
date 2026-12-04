@@ -10,9 +10,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Antonio:wght@400;600;700&family=Share+Tech+Mono&family=Orbitron:wght@500;700;900&family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=dreadnought-1">
+  <link rel="stylesheet" href="style.css?v=refit-1">
   <script src="../embedded_theme.js?v=1"></script>
-  <script type="module" src="game.mjs?v=dreadnought-1"></script>
+  <script type="module" src="game.mjs?v=refit-1"></script>
 </head>
 <body data-state="menu">
   <main class="arcade" id="arcade">
@@ -81,13 +81,14 @@
         <div class="title-block">
           <div class="kicker"><span class="dot"></span>FREE-ROAMING SPACE ARCADE</div>
           <h1 id="game-title"><span>VOID</span> <span>PATROL</span></h1>
-          <p class="lede">Hunt the six-cannon fortresses. Break every gun, or thread one shot through the open core. Every fifth sector, a dreadnought arrives. Survive and upgrade between sectors.</p>
+          <p class="lede">Hunt the six-cannon fortresses. Break every gun, or thread one shot through the open core. Every fifth sector, a dreadnought arrives. Refit between sectors, retry any sector you lose, and see how far you can go.</p>
           <div class="difficulty">
             <span class="difficulty-label" id="difficulty-label">DIFFICULTY</span>
             <div class="difficulty-options" id="difficulty-options" role="radiogroup" aria-labelledby="difficulty-label" aria-describedby="difficulty-detail"></div>
             <p class="difficulty-detail" id="difficulty-detail" aria-live="polite"></p>
           </div>
           <div class="actions">
+            <button id="continue" class="jump continue" type="button" hidden>CONTINUE<small id="continue-detail">SECTOR 01</small></button>
             <button id="launch" class="jump" type="button">LAUNCH</button>
             <button id="open-hangar" class="ghost big" type="button">HANGAR</button>
           </div>
@@ -133,6 +134,14 @@
               <div class="wallet"><span class="k">SALVAGE</span><span class="v scrap"><i class="cog" aria-hidden="true"></i><span id="wallet">0</span></span><small>Earned from stations, fighters, and drops.</small></div>
             </div>
             <div id="hangar-items" class="hangar-items"></div>
+            <section class="livery-panel" aria-labelledby="livery-title">
+              <div class="livery-panel-head"><h3 id="livery-title">LIVERY</h3><span>HULL PAINTS AND ENGINE TRAILS</span></div>
+              <div class="livery-body">
+                <canvas id="livery-preview" class="livery-preview" role="img" aria-label="Your ship in its equipped livery"></canvas>
+                <div id="hangar-livery" class="livery"></div>
+              </div>
+              <p class="livery-note">Paints and trails are rare drops. Fighters carry them now and then; dreadnoughts usually do. Fly into a glowing crystal to recover it.</p>
+            </section>
             <p id="hangar-feedback" class="hangar-feedback" role="status" aria-live="polite">Upgrades apply to every new run and save in this browser.</p>
             <div class="hangar-actions">
               <button id="hangar-launch" class="jump" type="button">LAUNCH</button>
@@ -158,21 +167,29 @@
         <div class="window wide"><div class="window-inner">
           <div class="panel-title"><span id="clear-label">SECTOR CLEAR</span><span>SALVAGE BANKED</span></div>
           <div class="window-body">
-            <h2 id="upgrade-title">Choose one system upgrade</h2>
-            <p id="upgrade-detail">Hull repaired by 25. Shields restored. The next sector is waiting.</p>
+            <h2 id="upgrade-title">Refit and choose an upgrade</h2>
+            <p id="upgrade-detail">Hull repaired by 25 on the jump. Shields restored. The next sector is waiting.</p>
+            <p id="upgrade-finds" class="finds" role="status" hidden></p>
+            <div id="upgrade-refit" class="refit"></div>
+            <div class="choose-label">CHOOSE ONE FREE UPGRADE TO JUMP</div>
             <div id="upgrade-choices" class="upgrade-choices"></div>
           </div>
         </div></div>
       </section>
 
       <section id="gameover" class="screen modal-screen" aria-labelledby="gameover-title" hidden>
-        <div class="window compact"><div class="window-inner">
-          <div class="panel-title"><span id="record-label">SHIP DESTROYED</span><span id="gameover-meta">FLIGHT RECORD</span></div>
+        <div class="window wide"><div class="window-inner">
+          <div class="panel-title"><span id="record-label">SHIP LOST</span><span id="gameover-meta">FLIGHT RECORD</span></div>
           <div class="window-body">
-            <h2 id="gameover-title">Go again. Go further.</h2>
-            <div class="result-grid"><div><span>SCORE</span><strong id="final-score">0</strong></div><div><span>SECTOR</span><strong id="final-sector">1</strong></div><div><span>SALVAGE</span><strong id="final-salvage">0</strong></div></div>
-            <button id="retry" class="jump" type="button">LAUNCH AGAIN</button>
-            <button id="gameover-hangar" class="ghost big" type="button">OPEN HANGAR</button>
+            <h2 id="gameover-title">Back to the start of the sector</h2>
+            <p id="gameover-detail">Upgrades, salvage, and rare drops are kept.</p>
+            <div class="result-grid"><div><span>SCORE</span><strong id="final-score">0</strong></div><div><span>SECTOR</span><strong id="final-sector">1</strong></div><div><span>RUN SALVAGE</span><strong id="final-salvage">0</strong></div><div><span>LOSSES</span><strong id="final-losses">1</strong></div></div>
+            <p id="gameover-finds" class="finds" role="status" hidden></p>
+            <div id="gameover-refit" class="refit"></div>
+            <div class="lost-actions">
+              <button id="retry" class="jump" type="button">RETRY SECTOR</button>
+              <button id="gameover-hangar" class="ghost big" type="button">END RUN</button>
+            </div>
           </div>
         </div></div>
       </section>

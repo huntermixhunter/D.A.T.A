@@ -227,7 +227,7 @@ def run(base, artifacts):
         page.screenshot(path=str(artifacts / "void-patrol-title.png"))
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.locator("#open-hangar").click(); expect(page.locator("#hangar")).to_be_visible()
-        assert page.locator(".hangar-item").count() == 4
+        assert page.locator(".hangar-item").count() == 5
         page.screenshot(path=str(artifacts / "void-patrol-hangar.png"))
         page.locator("#hangar-back").click(); expect(page.locator("#menu")).to_be_visible()
         checks.append("title screen, threat briefing, hangar screen, and desktop layout")

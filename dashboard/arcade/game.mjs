@@ -1,4 +1,4 @@
-import { Game, HANGAR, UPGRADES, DIFFICULTIES, BOSS_EVERY, LASER_BLUE_AT, LASER_UPGRADE, cleanProfile, difficultyFor, purchase, hangarCost, clamp } from './engine.mjs';
+import { Game, HANGAR, UPGRADES, DIFFICULTIES, BOSS_EVERY, COSMETICS, RARITIES, SLOT_NAMES, cleanProfile, cleanLivery, cosmeticFor, difficultyFor, purchase, hangarCost, clamp } from './engine.mjs';
 import { Renderer } from './renderer.mjs';
 
 const $ = id => document.getElementById(id);
@@ -16,6 +16,8 @@ const paths = {
   arrow: '<path d="m4 19 8-16 8 16-8-4zM9 20l3 2 3-2"/>',
   orbit: '<circle cx="12" cy="12" r="4"/><ellipse cx="12" cy="12" rx="11" ry="6" transform="rotate(-35 12 12)"/><path d="M17 2v4h4"/>',
   ring: '<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8"/><path d="M12 0v3m0 18v3M0 12h3m18 0h3"/>',
+  lens: '<path d="M12 3c3.4 2.6 3.4 15.4 0 18c-3.4-2.6-3.4-15.4 0-18zM2 12h6m8 0h6M19 9l3 3-3 3"/>',
+  wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/>',
 };
 const icon = name => '<svg viewBox="0 0 24 24" aria-hidden="true">' + (paths[name] || paths.hex) + '</svg>';
 document.querySelectorAll('[data-icon]').forEach(node => { node.innerHTML = icon(node.dataset.icon); });
@@ -186,7 +188,12 @@ class Sound {
       }
       case 'hurt': this.hiss(.2, .2, 3200, 500, 'bandpass'); this.tone(190, 60, .22, .07, 'square'); break;
       case 'shieldHit': this.tone(900, 1700, .14, .05); this.tone(1700, 800, .18, .03, 'triangle'); break;
-      case 'pickup': this.tone(880, 1320, .09, .05); this.tone(1320, 1760, .1, .04, 'sine', .07); break;
+      case 'pickup':
+        if (event.kind === 'cosmetic') [784, 988, 1175, 1568, 1976].forEach((f, i) => this.tone(f, f * 1.02, .24, .05, 'triangle', i * .07));
+        else { this.tone(880, 1320, .09, .05); this.tone(1320, 1760, .1, .04, 'sine', .07); }
+        break;
+      case 'drop': this.tone(1400, 2100, .18, .04, 'triangle'); this.tone(2100, 2800, .2, .03, 'sine', .1); break;
+      case 'equip': this.tone(660, 990, .1, .045, 'triangle'); this.tone(990, 1320, .12, .035, 'sine', .06); break;
       case 'pulse':
         if (!this.sample('pulse', .85, .85)) { this.tone(60, 900, .5, .12); this.hiss(.5, .18, 300, 5000, 'bandpass'); }
         break;
@@ -240,6 +247,10 @@ let profileId = '', profile = cleanProfile(null), profileReady = !embedded;
 let game = new Game(), credited = 0, active = !embedded, screen = 'menu', raf = 0, lastTime = 0, redraw = false;
 let hudTime = 0, toastUntil = 0, toastPriorityUntil = 0, formationNotice = -100, launchNotice = -100, lastBank = 0, startingBest = 0, pendingClear = 0, pendingDeath = 0;
 let stillFrame = false, fireTap = false, leavingFullscreen = false;
+// Rare drops recovered in the current sector, and every find this visit (marked NEW until equipped).
+let sectorFinds = [];
+const fresh = new Set();
+const pad2 = n => String(n).padStart(2, '0');
 const keys = new Set();
 const touch = { x: 0, y: 0, boost: false, fire: false, pointer: null };
 const mouse = { fire: false, steering: false, x: 0, y: 0 };
@@ -258,9 +269,11 @@ function save() {
   catch (_) { notice('Browser storage is unavailable. Upgrades and records will last only for this visit.'); return false; }
 }
 
-// Every run flies at the saved difficulty and knows how far the view reaches.
-function newGame() {
-  const flight = new Game({ hangar: profile.hangar, difficulty: profile.difficulty });
+// Every run flies at the saved difficulty and knows how far the view reaches. A saved run
+// resumes at the start of the sector it reached, at the difficulty it began with.
+function newGame(saved = null) {
+  const options = { hangar: profile.hangar, difficulty: profile.difficulty, owned: profile.livery.owned };
+  const flight = saved ? Game.resume(saved, options) : new Game(options);
   flight.viewRadius = renderer.viewRadius;
   return flight;
 }
@@ -276,22 +289,47 @@ function loadProfile(id) {
   } catch (_) { notice('Saved progress could not be read. This visit starts with a fresh hangar.'); }
   profile = cleanProfile(raw);
   audio.enabled = profile.sound;
+  renderer.setLivery(profile.livery);
   game = newGame();
   $('launch').disabled = false; $('hangar-launch').disabled = false; $('open-hangar').disabled = false;
-  $('launch-note').textContent = 'Your ship flies at all times. Steer it, pull the trigger, and keep moving.';
   updatePreferences(); renderDifficulty(); renderHangar(); updateRecords(); updateHud(); wake();
 }
 
 // Another tab may have banked or bought since this one loaded; start every write from the saved record.
+// Rare finds from either side are kept, and this tab's equipped livery stays as chosen.
 function refreshProfile() {
   if (!profileReady) return;
   try {
     const text = localStorage.getItem(storageKey());
     if (text) {
       const saved = cleanProfile(JSON.parse(text));
-      profile = { ...saved, sound: profile.sound, difficulty: profile.difficulty, clearedSector: Math.max(saved.clearedSector, profile.clearedSector) };
+      const livery = cleanLivery({ owned: [...saved.livery.owned, ...profile.livery.owned], paint: profile.livery.paint, trail: profile.livery.trail });
+      profile = { ...saved, sound: profile.sound, difficulty: profile.difficulty, livery, clearedSector: Math.max(saved.clearedSector, profile.clearedSector) };
     }
   } catch (_) { /* Keep the in-memory profile. */ }
+}
+
+// The run checkpoint is saved as each sector starts, so a reload can continue from there.
+function saveRun() {
+  if (!profileReady || game.mode === 'ready') return;
+  refreshProfile(); profile.run = game.record; save(); updateRecords();
+}
+function endRun() {
+  if (!profileReady) return;
+  refreshProfile(); profile.run = null; save();
+}
+
+// A rare drop is saved to the profile the moment it is recovered.
+function unlock(id) {
+  const item = cosmeticFor(id);
+  if (!item || !profileReady) return;
+  refreshProfile();
+  if (!profile.livery.owned.includes(id)) profile.livery.owned.push(id);
+  save(); fresh.add(id); sectorFinds.push(id);
+  if (game.mode === 'playing') {
+    toast(RARITIES[item.rarity].name + ' FIND / ' + item.name.toUpperCase() + ' ' + SLOT_NAMES[item.slot], 'rare', 3.2, true);
+    audio.say('Rare drop recovered!');
+  }
 }
 
 function bank() {
@@ -316,6 +354,15 @@ function updateRecords() {
   $('record-best').textContent = profile.best.toLocaleString();
   $('record-sector').textContent = String(profile.sector);
   $('record-runs').textContent = String(profile.runs);
+  if (!profileReady) return;
+  // A saved run offers Continue; Launch becomes New Run, which starts over at sector 1.
+  const run = profile.run;
+  $('continue').hidden = !run;
+  if (run) $('continue-detail').textContent = 'SECTOR ' + pad2(run.wave) + ' / ' + difficultyFor(run.difficulty).name.toUpperCase();
+  $('launch').textContent = run ? 'NEW RUN' : 'LAUNCH';
+  $('hangar-launch').textContent = run ? 'CONTINUE' : 'LAUNCH';
+  $('launch-note').textContent = run ? 'Continue resumes sector ' + run.wave + ' with your upgrades. New Run starts over at sector 1.'
+    : 'Your ship flies at all times. Steer it, pull the trigger, and keep moving.';
 }
 
 // The title screen's difficulty selector, a keyboard and gamepad friendly radio group.
@@ -377,6 +424,125 @@ function renderHangar() {
     card.append(button);
     $('hangar-items').append(card);
   }
+  renderLivery($('hangar-livery'));
+}
+
+// ---------- refit bay and livery ----------
+// Between sectors and after a loss, banked salvage buys the same permanent systems as the hangar.
+// They install at once and stay for every future run. Field repair is only offered after a clear.
+function renderRefit(node, mode) {
+  const wallet = profile.salvage, p = game.player;
+  const head = '<div class="refit-head"><span class="refit-title">REFIT BAY</span><span class="refit-wallet scrap"><i class="cog" aria-hidden="true"></i><b>'
+    + wallet.toLocaleString() + '</b></span><span class="refit-note">' + (mode === 'upgrade'
+      ? 'Spend salvage before you choose. Systems install now and stay for every run.'
+      : 'Spend salvage before you retry. Systems install now and stay for every run.') + '</span></div>';
+  const items = HANGAR.map(item => {
+    const level = profile.hangar[item.id], maxed = level >= item.max, cost = hangarCost(item.id, level);
+    const blue = game.turnsBlue(item.id);
+    const disabled = !profileReady || maxed || wallet < cost;
+    const label = maxed ? item.name + ' at maximum level' : 'Install ' + item.name + ' level ' + (level + 1) + ' for ' + cost + ' salvage';
+    return '<button type="button" class="refit-item" data-refit="' + item.id + '"' + (disabled ? ' disabled' : '') + ' aria-label="' + label + '"'
+      + ' title="' + (maxed ? 'Fully upgraded' : wallet < cost ? 'Earn ' + (cost - wallet) + ' more salvage' : item.detail) + '">'
+      + icon(item.icon) + '<span class="ri-text"><strong>' + item.name.toUpperCase() + '</strong><span class="ri-detail">' + item.detail
+      + (blue ? ' <em class="laser-note">TURNS YOUR LASERS BLUE</em>' : '') + '</span>'
+      + '<span class="levels mini" aria-hidden="true">' + Array.from({ length: item.max }, (_, i) => '<i class="' + (i < level ? 'filled' : '') + '"></i>').join('') + '</span></span>'
+      + '<span class="ri-cost">' + (maxed ? 'MAX' : '<span class="scrap"><i class="cog" aria-hidden="true"></i>' + cost.toLocaleString() + '</span>') + '</span></button>';
+  });
+  if (mode === 'upgrade') {
+    const cost = game.repairCost, full = p.hull >= game.maxHull;
+    items.push('<button type="button" class="refit-item repair" data-refit="repair"' + (full || wallet < cost ? ' disabled' : '')
+      + ' aria-label="' + (full ? 'Hull already at full strength' : 'Repair the hull fully for ' + cost + ' salvage') + '">'
+      + icon('wrench') + '<span class="ri-text"><strong>FIELD REPAIR</strong><span class="ri-detail">Hull ' + Math.ceil(p.hull) + ' of ' + game.maxHull
+      + '. Repair it fully before the jump.</span></span><span class="ri-cost">' + (full ? 'FULL' : '<span class="scrap"><i class="cog" aria-hidden="true"></i>' + cost.toLocaleString() + '</span>') + '</span></button>');
+  }
+  node.innerHTML = head + '<div class="refit-items">' + items.join('') + '</div><div class="livery compact"></div>';
+  renderLivery(node.querySelector('.livery'));
+}
+
+function swatchColor(item) {
+  if (item.color === 'prism') return 'conic-gradient(#ff4646, #ffd246, #46ff8c, #46c8ff, #8c46ff, #ff46c8, #ff4646)';
+  if (Array.isArray(item.color)) return 'rgb(' + item.color.join(',') + ')';
+  return 'linear-gradient(135deg, #c9ccd4, #6b707c 60%, #3a3d46)';
+}
+
+// Swatches for every paint and trail. Undiscovered ones show their rarity and stay locked.
+function renderLivery(node) {
+  if (!node) return;
+  const owned = new Set(profile.livery.owned), total = COSMETICS.filter(item => item.rarity !== 'stock').length;
+  const rows = ['paint', 'trail'].map(slot => {
+    const row = document.createElement('div');
+    row.className = 'livery-row';
+    const name = document.createElement('span');
+    name.className = 'livery-slot'; name.textContent = SLOT_NAMES[slot];
+    const list = document.createElement('div');
+    list.className = 'swatches'; list.setAttribute('role', 'group'); list.setAttribute('aria-label', SLOT_NAMES[slot]);
+    for (const item of COSMETICS.filter(entry => entry.slot === slot)) {
+      const have = item.rarity === 'stock' || owned.has(item.id), on = profile.livery[slot] === item.id;
+      const rarity = item.rarity === 'stock' ? 'standard' : RARITIES[item.rarity].name.toLowerCase();
+      const label = have ? item.name + ' ' + SLOT_NAMES[slot].toLowerCase() + ', ' + rarity : 'Undiscovered ' + rarity + ' ' + SLOT_NAMES[slot].toLowerCase();
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'swatch ' + slot + (have ? '' : ' locked') + (fresh.has(item.id) && !on ? ' new' : '');
+      button.dataset.livery = item.id; button.dataset.rarity = item.rarity; button.disabled = !have;
+      button.setAttribute('aria-pressed', String(on)); button.setAttribute('aria-label', label + (on ? ', equipped' : ''));
+      button.title = have ? label : label + '. Destroy fighters and dreadnoughts to find it.';
+      if (have) button.style.setProperty('--swatch', swatchColor(item));
+      list.append(button);
+    }
+    row.append(name, list);
+    return row;
+  });
+  const count = document.createElement('span');
+  count.className = 'livery-count'; count.textContent = profile.livery.owned.length + ' OF ' + total + ' RARE FINDS';
+  node.replaceChildren(...rows, count);
+  if (node.id === 'hangar-livery') renderer.preview($('livery-preview'));
+}
+
+// The refit bay on whichever between-sector screen is open, keeping focus on the control just used.
+function refreshRefit(focusKey = '') {
+  const node = screen === 'upgrade' ? $('upgrade-refit') : screen === 'dead' ? $('gameover-refit') : null;
+  if (node) renderRefit(node, screen);
+  if (screen === 'upgrade') renderChoices();
+  if (screen === 'hangar') renderHangar();
+  if (focusKey) {
+    const scope = screen === 'hangar' ? $('hangar') : node;
+    const target = scope?.querySelector('[data-refit="' + focusKey + '"]:not(:disabled), [data-livery="' + focusKey + '"]:not(:disabled)')
+      || scope?.querySelector('button:not(:disabled)');
+    target?.focus({ preventScroll: true });
+  }
+}
+
+function buyRefit(id) {
+  if (!profileReady || !['upgrade', 'dead'].includes(screen)) return;
+  refreshProfile();
+  if (id === 'repair') {
+    const cost = game.repairCost;
+    if (profile.salvage < cost || !game.repair()) { refreshRefit(id); return; }
+    profile.salvage -= cost;
+  } else {
+    if (!purchase(profile, id)) { refreshRefit(id); return; }
+    game.refit(profile.hangar);
+  }
+  save(); audio.unlock(); audio.play({ type: 'pickup' });
+  refreshRefit(id); updateHud();
+}
+
+function equip(id) {
+  const item = cosmeticFor(id);
+  if (!item || !profileReady) return;
+  refreshProfile();
+  if (item.rarity !== 'stock' && !profile.livery.owned.includes(id)) return;
+  profile.livery[item.slot] = id; save();
+  renderer.setLivery(profile.livery); redraw = true; wake();
+  audio.unlock(); audio.play({ type: 'equip' });
+  refreshRefit(id);
+}
+for (const id of ['upgrade-refit', 'gameover-refit', 'hangar-livery']) {
+  $(id).addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || button.disabled) return;
+    if (button.dataset.refit) buyRefit(button.dataset.refit);
+    else if (button.dataset.livery) equip(button.dataset.livery);
+  });
 }
 
 function showScreen(next, focus = true) {
@@ -391,7 +557,7 @@ function showScreen(next, focus = true) {
   if (next === 'hangar') renderHangar();
   if (next === 'menu') updateRecords();
   if (focus) {
-    const target = { playing: 'field', menu: 'launch', hangar: 'hangar-launch', paused: 'resume', dead: 'retry' }[next];
+    const target = { playing: 'field', menu: $('continue').hidden ? 'launch' : 'continue', hangar: 'hangar-launch', paused: 'resume', dead: 'retry' }[next];
     if (target) $(target).focus({ preventScroll: true });
     if (next === 'upgrade') $('upgrade-choices').querySelector('button')?.focus({ preventScroll: true });
   }
@@ -415,14 +581,37 @@ function toast(message, tone = '', seconds = 2.5, priority = false) {
   toastUntil = performance.now() + seconds * 1000;
 }
 
-function launch() {
-  if (!profileReady || !['menu', 'hangar', 'dead'].includes(screen)) return;
-  bank(); game = newGame(); credited = 0; lastBank = 0; pendingClear = pendingDeath = 0;
-  renderer.reset(); refreshProfile();
-  formationNotice = launchNotice = -100; toastPriorityUntil = 0; startingBest = profile.best; profile.runs++; save(); clearInput();
+// A new run starts over at sector 1 and replaces any saved run. Continue resumes the saved one.
+function launch(resume = false) {
+  if (!profileReady || !['menu', 'hangar'].includes(screen)) return;
+  bank(); refreshProfile();
+  const saved = resume ? profile.run : null;
+  game = newGame(saved); credited = 0; lastBank = 0; pendingClear = pendingDeath = 0; sectorFinds = [];
+  renderer.reset();
+  formationNotice = launchNotice = -100; toastPriorityUntil = 0; startingBest = profile.best;
+  if (!saved) { profile.runs++; profile.run = null; }
+  save(); clearInput();
   audio.unlock(); game.start(); showScreen('playing');
-  toast('BREAK THE SIX CANNONS. THEN DESTROY THE CORE.', '', 4.5);
+  if (saved) toast('SECTOR ' + pad2(game.wave) + ' / FLIGHT RESUMED', 'good', 3);
+  else toast('BREAK THE SIX CANNONS. THEN DESTROY THE CORE.', '', 4.5);
   audio.say('Blast off!');
+}
+// Enter or A on the title: a focused level starts a new run there; otherwise continue a saved run if there is one.
+function titleConfirm() {
+  const focused = document.activeElement;
+  if (focused?.dataset?.difficulty) launch();
+  else if (focused === $('continue') || focused === $('launch')) focused.click();
+  else launch(!!profile.run);
+}
+// After a loss, fly the same sector again from its start.
+function retry() {
+  if (!active || screen !== 'dead' || game.mode !== 'dead') return;
+  bank(); clearInput(); renderer.reset(); audio.unlock();
+  if (!game.retrySector()) return;
+  pendingDeath = 0; sectorFinds = []; formationNotice = launchNotice = -100; toastPriorityUntil = 0;
+  showScreen('playing');
+  toast('SECTOR ' + pad2(game.wave) + ' / TRY AGAIN', '', 3);
+  if (!game.boss) audio.say('Blast off!');
 }
 function pause(focus = true) {
   if (game.mode !== 'playing') return;
@@ -434,9 +623,9 @@ function resume() {
   if (!active || document.hidden || game.mode !== 'paused') return;
   clearInput(); audio.unlock(); game.resume(); showScreen('playing');
 }
-// Leave a run for the hangar or the title screen, banking everything earned.
+// End a run for the hangar or the title screen, banking everything earned. The saved run is cleared.
 function leaveRun(next) {
-  bank(); clearInput(); audio.suspend(); game = newGame(); credited = 0; pendingClear = pendingDeath = 0;
+  bank(); endRun(); clearInput(); audio.suspend(); game = newGame(); credited = 0; pendingClear = pendingDeath = 0; sectorFinds = [];
   renderer.reset(); showScreen(next);
 }
 function goHangar() { leaveRun('hangar'); }
@@ -446,41 +635,64 @@ function firePulse() {
   if (!game.pulse()) toast('NO PULSE CHARGES. CLEAR A SECTOR TO RECHARGE.', 'warn', 2, true);
 }
 
-function showUpgrades() {
-  const boss = game.bossSector, nextBoss = (game.wave + 1) % BOSS_EVERY === 0;
-  $('clear-label').textContent = 'SECTOR ' + String(game.wave).padStart(2, '0') + ' CLEAR';
-  $('upgrade-title').textContent = boss ? 'Dreadnought destroyed. Choose one system upgrade' : 'Choose one system upgrade';
-  $('upgrade-detail').textContent = (boss ? 'Hull fully repaired. Shields restored.' : 'Hull repaired by 25. Shields restored.')
-    + (nextBoss ? ' A dreadnought guards the next sector.' : ' The next sector is waiting.');
-  $('upgrade-choices').replaceChildren();
-  for (const id of game.choices) {
+// Name the rare drops recovered this sector, so finds made at the clear are never missed.
+function renderFinds(id) {
+  const node = $(id);
+  node.hidden = !sectorFinds.length;
+  node.textContent = sectorFinds.length ? 'RARE DROP RECOVERED / ' + sectorFinds.map(found => {
+    const item = cosmeticFor(found);
+    return item.name.toUpperCase() + ' ' + SLOT_NAMES[item.slot] + ' (' + RARITIES[item.rarity].name + ')';
+  }).join(', ') + '. Equip it in the livery below.' : '';
+}
+
+function renderChoices() {
+  const nodes = game.choices.map(id => {
     const upgrade = UPGRADES.find(item => item.id === id) || { id: 'repair', name: 'Field service', tag: 'SUPPORT', icon: 'shield', detail: 'Fully repair your hull and bank 60 extra salvage.', max: 0 };
-    const blue = id === LASER_UPGRADE && game.laser === 'red' && game.upgrades[id] + 1 >= LASER_BLUE_AT;
+    const blue = game.turnsBlue(id);
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'upgrade-card'; button.dataset.choice = id;
     button.innerHTML = icon(upgrade.icon) + '<span class="eyebrow">' + upgrade.tag + (upgrade.max ? ' / LEVEL ' + (game.upgrades[id] + 1) + ' OF ' + upgrade.max : '') + '</span><strong>' + upgrade.name.toUpperCase() + '</strong><span class="description">' + upgrade.detail + '</span>'
       + (blue ? '<span class="laser-note">UPGRADES YOUR CANNONS TO BLUE LASERS</span>' : '') + '<span class="choose">INSTALL AND JUMP</span>';
     button.addEventListener('click', () => {
-      const laser = game.laser;
+      const announced = game.shownLaser;
       if (!active || !game.chooseUpgrade(id)) return;
-      renderer.reset(); clearInput(); audio.unlock(); toastPriorityUntil = 0; showScreen('playing');
+      renderer.reset(); clearInput(); audio.unlock(); toastPriorityUntil = 0; sectorFinds = []; showScreen('playing');
       toast(upgrade.name.toUpperCase() + ' INSTALLED', 'good', 3);
       // A dreadnought warning or the blue laser callout speaks for this jump instead.
-      if (!game.boss && game.laser === laser) audio.say('Blast off!');
+      if (!game.boss && game.laser === announced) audio.say('Blast off!');
     });
-    $('upgrade-choices').append(button);
-  }
+    return button;
+  });
+  $('upgrade-choices').replaceChildren(...nodes);
+}
+
+function showUpgrades() {
+  const boss = game.bossSector, nextBoss = (game.wave + 1) % BOSS_EVERY === 0;
+  $('clear-label').textContent = 'SECTOR ' + pad2(game.wave) + ' CLEAR';
+  $('upgrade-title').textContent = boss ? 'Dreadnought destroyed. Refit and choose an upgrade' : 'Refit and choose an upgrade';
+  $('upgrade-detail').textContent = (boss ? 'Hull fully repaired on the jump. Shields restored.' : 'Hull repaired by 25 on the jump. Shields restored.')
+    + (nextBoss ? ' A dreadnought guards the next sector.' : ' The next sector is waiting.');
+  renderFinds('upgrade-finds');
+  renderRefit($('upgrade-refit'), 'upgrade');
+  renderChoices();
   showScreen('upgrade');
 }
 
+// A lost ship goes back to the start of its sector. The run continues; End Run banks it.
 function showGameOver() {
-  const record = game.score > startingBest && game.score > 0;
-  $('record-label').textContent = record ? 'NEW HIGH SCORE' : 'SHIP DESTROYED';
+  const record = game.score > startingBest && game.score > 0, mark = game.checkpoint || { score: 0 };
+  $('record-label').textContent = record ? 'NEW HIGH SCORE' : 'SHIP LOST';
+  $('gameover-title').textContent = 'Back to the start of sector ' + game.wave;
+  $('gameover-detail').textContent = 'Upgrades, salvage, and rare drops are kept. The score returns to ' + Math.floor(mark.score).toLocaleString() + ' for the retry.';
   $('final-score').textContent = Math.floor(game.score).toLocaleString();
   $('final-sector').textContent = game.wave;
   $('final-salvage').textContent = game.salvage.toLocaleString();
+  $('final-losses').textContent = String(game.losses + 1);
   $('gameover-meta').textContent = 'FLIGHT RECORD / ' + game.difficulty.name.toUpperCase();
+  $('retry').textContent = 'RETRY SECTOR ' + pad2(game.wave);
+  renderFinds('gameover-finds');
   showScreen('dead');
+  renderRefit($('gameover-refit'), 'dead');
 }
 
 function updateHud() {
@@ -547,9 +759,15 @@ function updateBossBar(boss, inFlight) {
 function consumeEvents() {
   for (const event of game.drainEvents()) {
     renderer.event(event); audio.play(event);
+    // Progress is saved even on the tick the ship is lost: the sector checkpoint and any rare find.
+    if (event.type === 'sector') saveRun();
+    if (event.type === 'pickup' && event.kind === 'cosmetic') unlock(event.item);
     // Once the ship is lost, no callout talks over the death sequence.
     if (game.mode === 'dead' && event.type !== 'death') continue;
     switch (event.type) {
+      case 'drop':
+        if (event.source !== 'boss') { toast('RARE DROP. GRAB IT.', 'rare', 2.6); audio.say('Rare drop!'); }
+        break;
       case 'formation':
         if (game.time - formationNotice > 14) { toast('FORMATION INBOUND', 'warn', 2.2); audio.say('Battle station!'); formationNotice = game.time; }
         break;
@@ -579,14 +797,20 @@ function consumeEvents() {
 
 // ---------- input ----------
 const padHeld = { pulse: false, start: false, confirm: false, back: false, dir: 0, side: 0 };
-function upgradeCards() { return [...$('upgrade-choices').querySelectorAll('.upgrade-card')]; }
-function moveUpgradeFocus(dir) {
-  const cards = upgradeCards(), index = cards.indexOf(document.activeElement);
-  if (cards.length) cards[index < 0 ? 0 : (index + dir + cards.length) % cards.length].focus();
+// On the clear and lost screens the stick walks every live control in order: refits, livery, then the jump or retry.
+function screenButtons() {
+  const scope = screen === 'upgrade' ? $('upgrade-screen') : screen === 'dead' ? $('gameover') : null;
+  return scope ? [...scope.querySelectorAll('button:not(:disabled)')] : [];
 }
-function chooseFocusedUpgrade() {
-  const cards = upgradeCards();
-  (cards.includes(document.activeElement) ? document.activeElement : cards[0])?.click();
+function moveScreenFocus(dir) {
+  const buttons = screenButtons(), index = buttons.indexOf(document.activeElement);
+  if (buttons.length) buttons[index < 0 ? 0 : (index + dir + buttons.length) % buttons.length].focus();
+}
+// A presses the focused control, or the default: the first upgrade card, or Retry.
+function confirmScreen() {
+  const buttons = screenButtons();
+  const fallback = screen === 'upgrade' ? $('upgrade-choices').querySelector('.upgrade-card') : $('retry');
+  (buttons.includes(document.activeElement) ? document.activeElement : fallback)?.click();
 }
 function pollPad() {
   const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(Boolean) : null;
@@ -605,16 +829,16 @@ function pollPad() {
   const dir = pad.x > .5 || pad.y > .5 ? 1 : pad.x < -.5 || pad.y < -.5 ? -1 : 0;
   const side = Math.abs(pad.x) > .5 && Math.abs(pad.x) >= Math.abs(pad.y) ? Math.sign(pad.x) : 0;
   if (pulse && !padHeld.pulse) firePulse();
-  if (screen === 'upgrade' && dir && dir !== padHeld.dir) moveUpgradeFocus(dir);
+  if ((screen === 'upgrade' || screen === 'dead') && dir && dir !== padHeld.dir) moveScreenFocus(dir);
   if (screen === 'menu' && side && side !== padHeld.side) stepDifficulty(side);
   if (start && !padHeld.start && game.mode === 'playing') pause();
   else if (confirm && !padHeld.confirm) {
-    // A or Start: launch from the title or game-over screen, resume from pause, install an upgrade.
+    // A or Start: launch or continue from the title, resume from pause, buy or install on the clear screen, retry after a loss.
     if (game.mode === 'paused') resume();
-    else if (screen === 'menu' || screen === 'dead') launch();
-    else if (screen === 'upgrade') chooseFocusedUpgrade();
+    else if (screen === 'menu') titleConfirm();
+    else if (screen === 'upgrade' || screen === 'dead') confirmScreen();
   }
-  // B on the game-over screen returns to the title, where the stick chooses the difficulty.
+  // B on the lost screen ends the run and returns to the title, where the stick chooses the difficulty.
   else if (back && !padHeld.back && screen === 'dead') leaveRun('menu');
   padHeld.pulse = pulse; padHeld.start = start; padHeld.confirm = confirm; padHeld.back = back; padHeld.dir = dir; padHeld.side = side;
   return true;
@@ -722,9 +946,10 @@ document.addEventListener('fullscreenchange', syncFullscreen);
 document.addEventListener('webkitfullscreenchange', syncFullscreen);
 
 // ---------- wiring ----------
-$('launch').addEventListener('click', launch);
-$('hangar-launch').addEventListener('click', launch);
-$('retry').addEventListener('click', launch);
+$('launch').addEventListener('click', () => launch());
+$('continue').addEventListener('click', () => launch(true));
+$('hangar-launch').addEventListener('click', () => launch(screen === 'hangar' && !!profile.run));
+$('retry').addEventListener('click', retry);
 $('open-hangar').addEventListener('click', () => { if (screen === 'menu' && profileReady) showScreen('hangar'); });
 $('hangar-back').addEventListener('click', () => { if (screen === 'hangar') showScreen('menu'); });
 $('pause').addEventListener('click', () => game.mode === 'paused' ? resume() : pause());
@@ -767,7 +992,9 @@ window.addEventListener('keydown', event => {
     return;
   }
   if ((event.code === 'Enter' || event.code === 'NumpadEnter') && !(event.target instanceof HTMLButtonElement) && ['menu', 'dead'].includes(screen)) {
-    event.preventDefault(); launch(); return;
+    event.preventDefault();
+    if (screen === 'menu') titleConfirm(); else retry();
+    return;
   }
   if (game.mode !== 'playing' || !controls.has(event.code)) return;
   event.preventDefault(); keys.add(event.code);
@@ -784,7 +1011,10 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => { bank(); clearInput(); audio.suspend(); cancelAnimationFrame(raf); raf = 0; });
 new ResizeObserver(() => { resizeView(); redraw = true; wake(); }).observe($('stage'));
 new ResizeObserver(() => { renderer.resizeRadar(); redraw = true; wake(); }).observe($('radar'));
-renderer.ready.then(ok => { if (!ok) notice('Some ship artwork could not load. Flight silhouettes stand in until it returns.'); redraw = true; wake(); });
+renderer.ready.then(ok => {
+  if (!ok) notice('Some ship artwork could not load. Flight silhouettes stand in until it returns.');
+  renderer.preview($('livery-preview')); redraw = true; wake();
+});
 window.addEventListener('gamepadconnected', () => { if (['paused', 'menu', 'dead', 'upgrade'].includes(screen)) wake(); });
 // Re-render crisply when the window moves to a screen with a different pixel density.
 (function watchDensity() {
