@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Game, WORLD, delta, distance, wrap, angleDiff, cleanProfile, purchase, hangarCost, UPGRADES, DIFFICULTIES, DEFAULT_DIFFICULTY,
-  BOSS_EVERY, LASER_BLUE_AT, LASER_UPGRADE, SPAWN_RADIUS, CAMERA_LEAD, SHIP } from '../arcade/engine.mjs';
+  BOSS_EVERY, LASER_BLUE_DAMAGE, SPAWN_RADIUS, CAMERA_LEAD, SHIP } from '../arcade/engine.mjs';
 import { VIEW_SPAN, zoomFor } from '../arcade/renderer.mjs';
 
 function seeded() {
@@ -151,14 +151,17 @@ test('batteries power the dreadnought shield; the hull only takes damage once th
   assert.equal(boss.hp, hp - 5, 'the exposed hull takes damage');
   g.player.x = wrap(boss.x + 150); g.player.y = boss.y; g.player.pulses = 1;
   assert.ok(g.pulse()); assert.equal(boss.hp, hp - 17, 'a pulse hits the exposed hull');
-  const score = g.score, salvage = g.salvage;
-  g.damageBoss(boss, 1e6);
+  const score = g.score, salvage = g.salvage, random = g.random;
+  // Force the dreadnought's rare drop; it is recovered automatically when the sector clears.
+  g.random = () => 0; g.damageBoss(boss, 1e6); g.random = random;
   assert.equal(boss.dead, true); assert.equal(g.bossKills, 1);
   assert.ok(g.drainEvents().some(event => event.type === 'bossDown'));
   g.step(1 / 60);
   assert.equal(g.mode, 'upgrade'); assert.equal(g.remaining, 0); assert.equal(g.clearedSector, 5);
   assert.ok(g.score - score >= 5000, 'a dreadnought is worth at least 5,000');
   assert.ok(g.salvage - salvage >= 400, 'and pays out a large salvage bonus');
+  assert.deepEqual(g.found, ['paint-cobalt'], 'the rare cache is recovered at the clear');
+  assert.ok(g.owned.has('paint-cobalt') && g.pickups.every(item => item.kind !== 'cosmetic' || item.life <= 0));
   g.player.hull = 7;
   assert.ok(g.chooseUpgrade(g.choices[0]));
   assert.equal(g.player.hull, g.maxHull, 'destroying a dreadnought earns a full repair');
@@ -205,14 +208,18 @@ test('ramming the dreadnought bounces the ship and hurts', () => {
   assert.ok(distance(g.player, boss) > 130, 'the ship is pushed back out');
 });
 
-test('cannons fire red lasers until the damage upgrade is installed, then blue', () => {
-  assert.equal(LASER_UPGRADE, 'power');
-  assert.equal(LASER_BLUE_AT, 1);
+test('cannons fire red lasers until each shot deals double damage, then blue', () => {
+  assert.equal(LASER_BLUE_DAMAGE, 2);
   const g = game(); quiet(g);
   g.step(1 / 60, { fire: true });
   assert.ok(g.shots.length >= 2 && g.shots.every(shot => shot.color === 'red'));
   assert.equal(g.drainEvents().find(event => event.type === 'shot').laser, 'red');
-  assert.equal(new Game({ hangar: { cannons: 4 } }).laser, 'red', 'every run starts red, whatever the hangar');
+  assert.equal(new Game({ hangar: { cannons: 4 } }).laser, 'red', 'fire-rate hangar upgrades keep the lasers red');
+  assert.equal(new Game({ hangar: { lens: 3 } }).laser, 'red', 'three lens levels are not enough damage');
+  const lensed = new Game({ hangar: { lens: 4 } });
+  assert.equal(lensed.shotDamage, 2); assert.equal(lensed.laser, 'blue', 'four lens levels double the damage');
+  assert.equal(new Game({ hangar: { lens: 3 } }).turnsBlue('lens'), true);
+  assert.equal(g.turnsBlue('power'), true); assert.equal(g.turnsBlue('rapid'), false);
   const install = id => { g.mode = 'upgrade'; g.choices = [id]; assert.ok(g.chooseUpgrade(id)); quiet(g); };
   install('rapid');
   assert.equal(g.laser, 'red', 'fire rate does not change the color');
@@ -415,7 +422,7 @@ test('condition escalates from green to yellow to red', () => {
   assert.deepEqual(g.drainEvents().filter(event => event.type === 'condition').map(event => event.level), ['YELLOW', 'RED']);
 });
 
-test('shield absorbs damage, invulnerability prevents duplicate hits, and death is terminal', () => {
+test('shield absorbs damage, invulnerability prevents duplicate hits, and a loss holds until the sector is retried', () => {
   const g = game(); quiet(g); g.player.invulnerable = 0;
   g.damagePlayer(30); assert.equal(g.player.shield, 20); assert.equal(g.player.hull, 100);
   g.damagePlayer(30); assert.equal(g.player.shield, 20);
@@ -423,6 +430,13 @@ test('shield absorbs damage, invulnerability prevents duplicate hits, and death 
   advance(g, 4); assert.ok(g.player.shield > 0);
   g.player.invulnerable = 0; g.damagePlayer(1000); assert.equal(g.mode, 'dead'); assert.equal(g.player.hull, 0);
   const time = g.time; advance(g, 5); assert.equal(g.time, time); assert.equal(g.pulse(), false);
+  // Retrying flies the same sector from its checkpoint with a repaired ship; upgrades stay.
+  g.upgrades.power = 1; const wave = g.wave, mark = g.checkpoint.score; g.score += 999;
+  assert.equal(g.retrySector(), true); assert.equal(g.retrySector(), false);
+  assert.equal(g.mode, 'playing'); assert.equal(g.wave, wave); assert.equal(g.score, mark); assert.equal(g.losses, 1);
+  assert.equal(g.player.hull, g.maxHull); assert.equal(g.player.shield, g.maxShield); assert.equal(g.upgrades.power, 1);
+  assert.ok(g.bases.length >= 3 && g.bases.every(base => !base.dead));
+  assert.equal(g.record.losses, 1); assert.equal(g.record.wave, wave);
 });
 
 test('pulse clears nearby bullets and enemies, respects range, and consumes one charge', () => {
@@ -457,7 +471,16 @@ test('salvage purchase requires funds, respects caps, and improves a new ship', 
 test('saved state is bounded and malformed records cannot poison the simulation', () => {
   const p = cleanProfile({ salvage: -10, best: Infinity, sector: 10000, sound: 'yes', autofire: true, hangar: { armor: 1e50, reactor: -99, drive: '4', cannons: 9 } });
   assert.equal(p.salvage, 0); assert.equal(p.best, 0); assert.equal(p.sector, 999);
-  assert.deepEqual(p.hangar, { armor: 5, reactor: 0, drive: 0, cannons: 4 }); assert.equal(p.sound, true);
+  assert.deepEqual(p.hangar, { armor: 5, reactor: 0, drive: 0, cannons: 4, lens: 0 }); assert.equal(p.sound, true);
+  assert.deepEqual(p.livery, { owned: [], paint: 'paint-stock', trail: 'trail-ion' }); assert.equal(p.run, null);
+  const q = cleanProfile({ livery: { owned: ['paint-cobalt', 'bogus', 'paint-cobalt', 'paint-stock', 7], paint: 'paint-gold', trail: 'trail-ion' },
+    run: { wave: 7, score: 12.7, clearedSector: 50, difficulty: 'nope', upgrades: { power: 99, spread: -3 } } });
+  assert.deepEqual(q.livery, { owned: ['paint-cobalt'], paint: 'paint-stock', trail: 'trail-ion' }, 'unknown, repeated, and unowned items are dropped');
+  assert.equal(q.run.wave, 7); assert.equal(q.run.clearedSector, 6); assert.equal(q.run.difficulty, 'pilot');
+  assert.equal(q.run.upgrades.power, 4); assert.equal(q.run.upgrades.spread, 0);
+  assert.equal(cleanProfile({ run: { wave: 0 } }).run, null);
+  const resumed = Game.resume(q.run); resumed.start();
+  assert.equal(resumed.wave, 7); assert.equal(resumed.score, 12); assert.equal(resumed.laser, 'blue'); assert.equal(resumed.mode, 'playing');
   assert.equal(cleanProfile(null).sound, true);
   assert.equal(cleanProfile({ sound: false }).sound, false);
   assert.equal('autofire' in p, false, 'constant fire is gone; old records cannot turn it back on');

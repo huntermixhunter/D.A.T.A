@@ -136,7 +136,7 @@ def run(base, out):
         page.wait_for_timeout(900)
         page.screenshot(path=str(out / 'boss-destroyed.png'))
         expect(page.locator('#upgrade-screen')).to_be_visible(timeout=5000)
-        expect(page.locator('#upgrade-title')).to_have_text('Dreadnought destroyed. Choose one system upgrade')
+        expect(page.locator('#upgrade-title')).to_have_text('Dreadnought destroyed. Refit and choose an upgrade')
         page.screenshot(path=str(out / 'boss-upgrade.png'))
         page.locator('.upgrade-card').first.click()
         page.wait_for_function("fixtureGame.wave === 6 && fixtureGame.mode === 'playing'")

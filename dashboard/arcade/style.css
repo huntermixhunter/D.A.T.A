@@ -198,7 +198,7 @@ kbd { font: 11px var(--font-mono); padding: 2px 6px; border: 1px solid var(--lin
 .wallet .v { font-size: 30px; color: var(--orange); }
 .wallet .cog { width: 22px; height: 22px; }
 .wallet small { font-size: 11px; color: var(--dim); line-height: 1.4; }
-.hangar-items { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 14px 22px 6px; }
+.hangar-items { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; padding: 14px 22px 6px; }
 .hangar-item { display: flex; flex-direction: column; gap: 8px; padding: 12px; background: var(--panel2); border: 1px solid var(--line); }
 .hi-head { display: flex; align-items: center; gap: 10px; }
 .hi-head svg { width: 26px; height: 26px; color: var(--ftl-green); flex: none; }
@@ -219,9 +219,11 @@ kbd { font: 11px var(--font-mono); padding: 2px 6px; border: 1px solid var(--lin
 .hangar-feedback { margin: 6px 22px 0; font-size: 12px; color: var(--dim); min-height: 18px; }
 .hangar-actions { display: flex; gap: 14px; align-items: center; padding: 12px 22px 20px; }
 
-.modal-screen { display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0, 0, 0, .62); }
+/* Auto margins center a window yet let a tall one scroll from its top edge. */
+.modal-screen { display: flex; align-items: flex-start; justify-content: center; padding: 24px; background: rgba(0, 0, 0, .62); }
+.modal-screen > .window { margin: auto; }
 .window.compact { width: min(440px, 100%); }
-.window.wide { width: min(900px, 100%); }
+.window.wide { width: min(980px, 100%); }
 .window-body { padding: 18px 22px 22px; text-align: center; }
 .window-body h2 { margin: 2px 0 8px; font-family: var(--font-main); font-weight: 600; font-size: clamp(24px, 3.4vw, 34px); letter-spacing: .04em; }
 .window-body p { margin: 0 0 16px; font-size: 13px; line-height: 1.6; color: var(--text); }
@@ -240,7 +242,7 @@ kbd { font: 11px var(--font-mono); padding: 2px 6px; border: 1px solid var(--lin
 .upgrade-card strong { font-family: var(--font-main); font-size: 20px; font-weight: 600; letter-spacing: .06em; }
 .upgrade-card .description { flex: 1; font-size: 12px; line-height: 1.5; color: var(--text); }
 .upgrade-card .choose { font-family: var(--font-main); font-size: 14px; letter-spacing: .2em; color: var(--ftl-green); }
-.result-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 8px 0 18px; padding: 14px 0; border-block: 1px solid var(--line); }
+.result-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin: 8px 0 18px; padding: 14px 0; border-block: 1px solid var(--line); }
 .result-grid > div { display: grid; gap: 6px; }
 .result-grid span { font-family: var(--font-main); font-size: 11px; letter-spacing: .2em; color: var(--dim); }
 .result-grid strong { font-size: 22px; font-weight: 400; color: var(--ftl-green); font-variant-numeric: tabular-nums; }
@@ -371,7 +373,7 @@ body[data-state="menu"] .play-only, body[data-state="hangar"] .play-only { displ
 .boss-threat img { filter: hue-rotate(95deg) saturate(1.4) brightness(.92); }
 .boss-threat h3 { color: #ff5ad1; }
 
-/* ---------- Lasers: red from launch, blue after two weapon upgrades ---------- */
+/* ---------- Lasers: red from launch, blue once each shot deals double damage ---------- */
 #laser-name { color: #ff4d55; }
 .weapons[data-laser="blue"] #laser-name { color: #4d94ff; }
 .weapons[data-laser="red"] .charge b { background: #ff3f4a; box-shadow: 0 0 6px rgba(255, 63, 74, .5); }
@@ -397,6 +399,86 @@ body[data-state="menu"] .play-only, body[data-state="hangar"] .play-only { displ
 @media (max-width: 1080px) {
   :root[data-dashboard-theme] .ftl-status b { display: none; }
   :root[data-dashboard-theme] .hull-bar i { width: 4px; }
+}
+/* ---------- Continue, refit bay, and livery ---------- */
+.jump.continue { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; background: var(--ftl-green); }
+.jump.continue small { font: 400 12px var(--font-mono); letter-spacing: .14em; }
+.toast.rare { border-color: #be64ff; color: #d7a8ff; }
+.window-body .finds {
+  --cut: 7px; clip-path: var(--chamfer); margin: 0 0 14px; padding: 9px 14px; text-align: left; font-size: 12px;
+  background: color-mix(in srgb, #be64ff 14%, var(--panel)); border-left: 3px solid #be64ff; color: #e3c8ff;
+}
+.refit { text-align: left; margin: 4px 0 16px; padding: 12px 14px 10px; background: color-mix(in srgb, var(--panel2) 70%, transparent); border: 1px solid var(--line); }
+.refit-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-bottom: 10px; }
+.refit-title { font-family: var(--font-main); font-size: 14px; letter-spacing: .26em; color: var(--orange); }
+.refit-wallet { font-size: 18px; color: var(--orange); }
+.refit-wallet b { font-weight: 400; font-variant-numeric: tabular-nums; }
+.refit-note { flex: 1 1 260px; font-size: 11px; color: var(--dim); }
+.refit-items { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.refit-item {
+  --cut: 7px; clip-path: var(--chamfer); display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  min-height: 62px; padding: 8px 10px; text-align: left; border: 0; background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line-strong);
+  transition: box-shadow .12s, background .12s;
+}
+.refit-item svg { width: 22px; height: 22px; color: var(--ftl-green); }
+.refit-item:hover:not(:disabled), .refit-item:focus-visible { outline: none; background: var(--hover); box-shadow: inset 0 0 0 2px var(--ftl-green); }
+.refit-item:disabled { opacity: .5; }
+.ri-text { display: grid; gap: 3px; min-width: 0; }
+.ri-text strong { font-family: var(--font-main); font-size: 14px; font-weight: 600; letter-spacing: .1em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ri-detail { font-size: 11px; line-height: 1.35; color: var(--dim); }
+.ri-detail .laser-note { font-style: normal; color: #4d94ff; letter-spacing: .08em; }
+.levels.mini { gap: 2px; }
+.levels.mini i { width: 10px; height: 6px; }
+.ri-cost { font-size: 14px; color: var(--orange); white-space: nowrap; }
+.ri-cost .cog { width: 12px; height: 12px; }
+.refit-item.repair svg { color: var(--yellow); }
+.choose-label { margin: 0 0 8px; text-align: left; font-family: var(--font-main); font-size: 12px; letter-spacing: .26em; color: var(--ftl-green); }
+.upgrade-card { min-height: 180px; }
+.lost-actions { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+.window-body .lost-actions .ghost.big { margin-top: 0; height: 100%; }
+
+.livery { display: grid; gap: 8px; margin-top: 10px; }
+.livery-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.livery-slot { width: 112px; flex: none; font-family: var(--font-main); font-size: 11px; letter-spacing: .22em; color: var(--dim); }
+.swatches { display: flex; flex-wrap: wrap; gap: 7px; }
+.swatch {
+  position: relative; width: 30px; height: 30px; padding: 0; border-radius: 50%; border: 2px solid var(--line-strong);
+  background: var(--swatch, var(--panel2)); transition: transform .12s, border-color .12s;
+}
+.swatch.trail { width: 44px; height: 18px; border-radius: 9px; background: linear-gradient(90deg, transparent, var(--swatch, var(--panel2)) 70%, #fff); }
+.swatch.trail[data-livery="trail-rainbow"]:not(.locked) { background: linear-gradient(90deg, #ff4646, #ffd246, #46ff8c, #46c8ff, #8c46ff, #ff46c8); }
+.swatch:hover:not(:disabled), .swatch:focus-visible { transform: scale(1.12); border-color: var(--text); outline: none; }
+.swatch[aria-pressed="true"] { border-color: #fff; box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--ftl-green); }
+.swatch.locked, .swatch.trail.locked { opacity: 1; background: var(--panel2); border-style: dashed; }
+.swatch.locked::after { content: "?"; position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; color: var(--dim); }
+.swatch.locked[data-rarity="rare"] { border-color: color-mix(in srgb, #50a0ff 55%, var(--line)); }
+.swatch.locked[data-rarity="epic"] { border-color: color-mix(in srgb, #be64ff 55%, var(--line)); }
+.swatch.locked[data-rarity="legendary"] { border-color: color-mix(in srgb, #ffbe32 60%, var(--line)); }
+.swatch.new::before { content: ""; position: absolute; top: -4px; right: -4px; width: 9px; height: 9px; border-radius: 50%; background: var(--yellow); box-shadow: 0 0 6px var(--yellow); }
+.livery-count { font-size: 11px; color: var(--dim); }
+.livery.compact { padding-top: 10px; border-top: 1px solid var(--line); }
+.livery-panel { margin: 8px 22px 0; padding: 12px 14px; background: var(--panel2); border: 1px solid var(--line); }
+.livery-panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.livery-panel-head h3 { margin: 0; font-family: var(--font-main); font-size: 16px; font-weight: 600; letter-spacing: .14em; color: var(--orange); }
+.livery-panel-head span { font-family: var(--font-main); font-size: 11px; letter-spacing: .22em; color: var(--dim); }
+.livery-body { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 18px; align-items: center; }
+.livery-preview { display: block; width: 100%; height: 130px; margin-top: 10px; background: #000; border: 1px solid var(--line); }
+.livery-note { margin: 10px 0 0; font-size: 11px; line-height: 1.5; color: var(--dim); }
+@media (max-width: 1240px) {
+  .hangar-items { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  .refit-items { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .livery-body { grid-template-columns: 1fr; }
+  #gameover { padding: 12px; }
+}
+@media (max-width: 600px) {
+  .refit-items { grid-template-columns: 1fr; }
+  .hangar-items { grid-template-columns: 1fr; }
+  .livery-panel { margin: 8px 14px 0; }
+  .livery-slot { width: 100%; }
+  .lost-actions { grid-template-columns: 1fr; }
+  .lost-actions .jump { font-size: 19px; letter-spacing: .12em; padding-inline: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

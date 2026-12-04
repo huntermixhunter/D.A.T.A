@@ -1,4 +1,4 @@
-import { WORLD, TAU, FORTRESS, BOSS, CAMERA_LEAD, delta, distance, clamp } from './engine.mjs';
+import { WORLD, TAU, FORTRESS, BOSS, CAMERA_LEAD, COSMETICS, RARITIES, STOCK_LIVERY, cosmeticFor, wrap, delta, distance, clamp } from './engine.mjs';
 
 const VERSION = 2;
 const asset = name => new URL('./assets/' + name + '?v=' + VERSION, import.meta.url).href;
@@ -24,9 +24,21 @@ const PALETTE = {
   white: [255, 255, 255], cyan: [120, 222, 255], blue: [86, 158, 255], orange: [255, 150, 60],
   amber: [255, 196, 107], red: [255, 74, 61], green: [125, 255, 122], violet: [183, 115, 255],
   ember: [255, 110, 40], pink: [255, 90, 120], ftl: [110, 240, 138],
-  // Player lasers: red from launch, blue once the damage upgrade (Heavy rounds) is installed.
+  // Player lasers: red from launch, blue once the cannons deal double damage.
   crimson: [255, 38, 46], azure: [52, 128, 255], magenta: [255, 80, 200],
 };
+// Rare-drop colors: every paint and trail by id, the rarity glows, and a hue wheel for the prism finishes.
+const HUES = 12;
+const hueRgb = i => {
+  const h = i / HUES * 6, x = 1 - Math.abs(h % 2 - 1);
+  return [[1, x, 0], [x, 1, 0], [0, 1, x], [0, x, 1], [x, 0, 1], [1, 0, x]][Math.floor(h) % 6].map(v => Math.round(70 + v * 185));
+};
+for (let i = 0; i < HUES; i++) PALETTE['hue' + i] = hueRgb(i);
+for (const item of COSMETICS) if (Array.isArray(item.color)) PALETTE[item.id] = item.color;
+for (const [id, rarity] of Object.entries(RARITIES)) PALETTE['rarity-' + id] = rarity.color;
+const hueName = n => 'hue' + (((Math.floor(n) % HUES) + HUES) % HUES);
+// The jet stream follows the main nozzle for this long.
+const TRAIL_LIFE = .45;
 const laserColor = laser => laser === 'blue' ? 'azure' : laser === 'red' ? 'crimson' : 'cyan';
 const rgba = (name, a) => { const [r, g, b] = PALETTE[name]; return `rgba(${r},${g},${b},${a})`; };
 const canvas2d = (w, h) => {
@@ -102,6 +114,19 @@ function flameTexture(name, w = 128, h = 40) {
   grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(.1, 'rgba(255,255,255,.85)');
   grad.addColorStop(.3, rgba(name, .7)); grad.addColorStop(.65, rgba(name, .2)); grad.addColorStop(1, rgba(name, 0));
   g.fillStyle = grad; g.beginPath(); g.arc(0, 0, 1, Math.PI / 2, Math.PI * 1.5); g.closePath(); g.fill();
+  return c;
+}
+
+// Recolor the ship artwork while keeping its panel shading and silhouette.
+function paintCanvas(image, color, shade, maxWidth = 1024) {
+  const scale = Math.min(1, maxWidth / image.naturalWidth);
+  const w = Math.round(image.naturalWidth * scale), h = Math.round(image.naturalHeight * scale);
+  const c = canvas2d(w, h), g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(image, 0, 0, w, h);
+  if (color) { g.globalCompositeOperation = 'color'; g.fillStyle = `rgba(${color.join(',')},.72)`; g.fillRect(0, 0, w, h); }
+  if (shade) { g.globalCompositeOperation = 'multiply'; g.fillStyle = `rgb(${shade.join(',')})`; g.fillRect(0, 0, w, h); }
+  g.globalCompositeOperation = 'destination-in'; g.drawImage(image, 0, 0, w, h);
   return c;
 }
 
@@ -286,6 +311,8 @@ export class Renderer {
     };
     this.particles = []; this.popups = []; this.scheduled = []; this.wrecks = [];
     this.flashes = new Map();
+    // Equipped hull paint and engine trail, painted ship sprites by paint, and the live jet stream.
+    this.livery = { ...STOCK_LIVERY }; this.paints = new Map(); this.trail = [];
     this.clock = 0; this.shake = 0; this.hurt = 0; this.shieldFlash = 0; this.bossShieldFlash = 0; this.alarm = 0; this.alarmColor = 'red';
     this.look = { x: 0, y: 0 }; this.cam = { x: WORLD / 2, y: WORLD / 2 };
     this.travel = { x: 0, y: 0 };
@@ -321,8 +348,107 @@ export class Renderer {
   // Distance from the ship to the far corner of the view, in world units.
   get viewRadius() { return Math.hypot(this.w, this.h) / this.zoom / 2; }
 
+  setLivery(livery) {
+    this.livery = { paint: livery?.paint || STOCK_LIVERY.paint, trail: livery?.trail || STOCK_LIVERY.trail };
+  }
+
+  // Painted copies of the ship are built once per paint. The prism finish is a cycle of hues.
+  paintFor(id) {
+    const base = this.sprites.ship, item = cosmeticFor(id);
+    if (!base.loaded || !item?.color) return base;
+    if (!this.paints.has(id)) {
+      const image = base.image;
+      this.paints.set(id, item.color === 'prism'
+        ? Array.from({ length: HUES / 2 }, (_, i) => new Sprite(paintCanvas(image, PALETTE['hue' + i * 2], null, 640)))
+        : new Sprite(paintCanvas(image, item.color, item.shade)));
+    }
+    return this.paints.get(id);
+  }
+
+  // The player's ship in its equipped paint, drawn in the current ship-local transform.
+  shipArt(alpha = 1, pixels = ART.ship.width * this.zoom * this.dpr) {
+    const c = this.ctx, w = ART.ship.width;
+    if (!this.sprites.ship.loaded) return false;
+    const paint = this.paintFor(this.livery.paint);
+    const draw = (sprite, a) => { c.globalAlpha = a; c.drawImage(sprite.pick(pixels), -w / 2, -w * sprite.aspect / 2, w, w * sprite.aspect); };
+    if (Array.isArray(paint)) {
+      const t = this.reduced ? 0 : this.clock * .7, i = Math.floor(t) % paint.length;
+      draw(paint[i], alpha); draw(paint[(i + 1) % paint.length], alpha * (t - Math.floor(t)));
+    } else draw(paint, alpha);
+    c.globalAlpha = 1;
+    return true;
+  }
+
+  // Trail color by position along the stream: one color, or a moving spectrum for the rainbow trail.
+  trailColor(i = 0) {
+    const item = cosmeticFor(this.livery.trail);
+    return item?.color === 'prism' ? hueName(i * .35 + (this.reduced ? 0 : this.clock * 7)) : item?.color ? item.id : 'cyan';
+  }
+  // Stock flames keep the original cyan; unlocked trails color the exhaust too.
+  trailFlame() { return this.livery.trail === STOCK_LIVERY.trail ? null : this.trailColor(); }
+  flameTex(name) { return (this.tex.flame[name] ||= flameTexture(name)); }
+
+  updateTrail(game, dt) {
+    if (dt <= 0) return;
+    const p = game.player, nozzle = ART.ship.engines[0][0] * ART.ship.width;
+    if (game.mode === 'playing') {
+      this.trail.push({ x: wrap(p.x + Math.cos(p.angle) * nozzle), y: wrap(p.y + Math.sin(p.angle) * nozzle), t: this.clock, boost: p.boosting });
+    }
+    while (this.trail.length && this.clock - this.trail[0].t > TRAIL_LIFE) this.trail.shift();
+  }
+
+  // The jet stream: a tapering ribbon through recent nozzle positions, brighter while boosting.
+  drawTrail(game) {
+    const points = this.trail, p = game.player, c = this.ctx;
+    if (points.length < 2 || !this.place(p.x, p.y, 600)) return;
+    c.globalCompositeOperation = 'lighter'; c.lineCap = 'butt';
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i], k = clamp(1 - (this.clock - b.t) / TRAIL_LIFE, 0, 1);
+      const ax = delta(a.x, p.x), ay = delta(a.y, p.y), bx = delta(b.x, p.x), by = delta(b.y, p.y);
+      if (k <= 0 || Math.hypot(bx - ax, by - ay) > 160) continue;
+      const color = this.trailColor(points.length - i), width = (b.boost ? 15 : 10) * Math.pow(k, .8);
+      c.beginPath(); c.moveTo(ax, ay); c.lineTo(bx, by);
+      c.strokeStyle = rgba(color, .15 * k); c.lineWidth = width * 2.6; c.stroke();
+      c.strokeStyle = rgba(color, .5 * k); c.lineWidth = width * .55 + .6; c.stroke();
+    }
+    c.globalCompositeOperation = 'source-over';
+  }
+
+  // A still jet stream for the title ship and the livery preview, in ship-local units.
+  staticTrail(length, strength = 1) {
+    const c = this.ctx, x0 = ART.ship.engines[0][0] * ART.ship.width + 6, x1 = x0 - length;
+    const prism = cosmeticFor(this.livery.trail)?.color === 'prism';
+    for (const [half, alpha] of [[20, .2 * strength], [6, .6 * strength]]) {
+      const grad = c.createLinearGradient(x0, 0, x1, 0);
+      for (let s = 0; s <= 4; s++) grad.addColorStop(s / 4, rgba(prism ? hueName(s * 2.5 + this.clock * 3) : this.trailColor(), alpha * (1 - s / 4)));
+      c.fillStyle = grad;
+      c.beginPath(); c.moveTo(x0, -half); c.lineTo(x1, -half * .25); c.lineTo(x1, half * .25); c.lineTo(x0, half); c.closePath(); c.fill();
+    }
+  }
+
+  // A still of the ship in its livery for the hangar, drawn into a separate canvas.
+  preview(canvas) {
+    const box = canvas.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(box.width * dpr)), h = Math.max(1, Math.round(box.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const main = this.ctx, c = canvas.getContext('2d');
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.fillStyle = '#000'; c.fillRect(0, 0, w, h);
+    if (!this.sprites.ship.loaded) return;
+    const size = Math.min(w * .5, h * 1.25), k = size / ART.ship.width, angle = -.16;
+    c.setTransform(Math.cos(angle) * k, Math.sin(angle) * k, -Math.sin(angle) * k, Math.cos(angle) * k, w * .6, h * .54);
+    this.ctx = c;
+    try {
+      c.globalCompositeOperation = 'lighter';
+      this.staticTrail(ART.ship.width * 1.7);
+      this.flames('ship', 1, 2, this.trailFlame());
+      c.globalCompositeOperation = 'source-over';
+      this.shipArt(1, size);
+    } finally { this.ctx = main; }
+  }
+
   reset() {
-    this.particles = []; this.popups = []; this.scheduled = []; this.wrecks = [];
+    this.particles = []; this.popups = []; this.scheduled = []; this.wrecks = []; this.trail = [];
     this.flashes.clear();
     this.shake = 0; this.hurt = 0; this.shieldFlash = 0; this.bossShieldFlash = 0; this.alarm = 0;
     this.look = { x: 0, y: 0 };
@@ -526,9 +652,22 @@ export class Renderer {
         this.scheduled.push({ t: .18, x: x + 30, y: y - 20, size: 55 }, { t: .34, x: x - 25, y: y + 18, size: 60 });
         this.hurt = 1;
         break;
-      case 'pickup':
+      case 'pickup': {
+        if (event.kind === 'cosmetic') {
+          const item = cosmeticFor(event.item), color = 'rarity-' + event.rarity;
+          this.emitParticle({ type: 'glow', x, y, vx: 0, vy: 0, size: 220, grow: 160, life: .45, max: .45, color, alpha: .9 });
+          this.emitParticle({ type: 'ring', x, y, radius: 240, life: .7, max: .7, color, width: 3 });
+          this.popup(x, y, RARITIES[event.rarity].name + '  ' + (item?.name || '').toUpperCase(), rgba(color, 1), true);
+          break;
+        }
         this.emitParticle({ type: 'glow', x, y, vx: 0, vy: 0, size: 70, grow: 40, life: .25, max: .25, color: event.kind === 'repair' ? 'ftl' : 'amber', alpha: .9 });
         this.popup(x, y, event.kind === 'repair' ? '+' + event.amount + ' HULL' : '+' + event.amount + ' SALVAGE', event.kind === 'repair' ? '#6ef08a' : '#ff9900');
+        break;
+      }
+      case 'drop':
+        this.emitParticle({ type: 'ring', x, y, radius: 160, life: .6, max: .6, color: 'rarity-' + event.rarity, width: 3 });
+        this.emitParticle({ type: 'glow', x, y, vx: 0, vy: 0, size: 150, grow: 60, life: .35, max: .35, color: 'rarity-' + event.rarity, alpha: .85 });
+        if (event.source !== 'boss') this.popup(x, y - 40, 'RARE DROP', rgba('rarity-' + event.rarity, 1));
         break;
       case 'condition':
         this.alarm = event.level === 'GREEN' ? 0 : 1;
@@ -566,8 +705,8 @@ export class Renderer {
     return true;
   }
 
-  flames(key, thrust, seed = 0) {
-    const spec = typeof key === 'string' ? ART[key] : key, w = spec.width, c = this.ctx, tex = this.tex.flame[spec.flame];
+  flames(key, thrust, seed = 0, flame = null) {
+    const spec = typeof key === 'string' ? ART[key] : key, w = spec.width, c = this.ctx, tex = this.flameTex(flame || spec.flame);
     const flicker = this.reduced ? 1 : 1 + Math.sin(this.clock * 53 + seed) * .07 + Math.sin(this.clock * 31 + seed * 2) * .05;
     for (const [fx, fy, length, height] of spec.engines) {
       const len = w * (.12 + thrust * .3) * length * flicker, hgt = w * height * (.9 + thrust * .25);
@@ -807,6 +946,7 @@ export class Renderer {
   drawPickups(game) {
     const c = this.ctx;
     for (const item of game.pickups) {
+      if (item.kind === 'cosmetic') { this.drawCache(item); continue; }
       const spin = item.kind === 'salvage' ? this.clock * 1.6 + item.id : 0;
       if (!this.place(item.x, item.y, 40)) continue;
       const fading = item.life < 5 ? .55 + .45 * Math.sin(this.clock * 12) : 1;
@@ -818,6 +958,25 @@ export class Renderer {
       c.drawImage(tex, -14, -14, 28, 28);
       c.globalAlpha = 1;
     }
+  }
+
+  // A rare cache: a spinning crystal in its rarity color, with a slow beacon pulse.
+  drawCache(item) {
+    const c = this.ctx, color = 'rarity-' + item.rarity, pulse = this.reduced ? 1 : 1 + Math.sin(this.clock * 5 + item.id) * .15;
+    const fading = item.life < 6 ? .55 + .45 * Math.sin(this.clock * 12) : 1;
+    if (!this.place(item.x, item.y, 120)) return;
+    c.globalCompositeOperation = 'lighter';
+    c.globalAlpha = .75 * fading; c.drawImage(this.tex.glow[color], -46 * pulse, -46 * pulse, 92 * pulse, 92 * pulse);
+    c.globalAlpha = .5 * fading; c.drawImage(this.tex.glow.white, -14, -14, 28, 28);
+    c.globalCompositeOperation = 'source-over';
+    this.place(item.x, item.y, 120, this.reduced ? 0 : this.clock * 1.3 + item.id);
+    c.globalAlpha = fading;
+    const grad = c.createLinearGradient(0, -19, 0, 19);
+    grad.addColorStop(0, '#ffffff'); grad.addColorStop(.45, rgba(color, 1)); grad.addColorStop(1, rgba(color, .55));
+    c.fillStyle = grad; c.strokeStyle = 'rgba(255,255,255,.9)'; c.lineWidth = 1.6;
+    c.beginPath(); c.moveTo(0, -19); c.lineTo(12, 0); c.lineTo(0, 19); c.lineTo(-12, 0); c.closePath(); c.fill(); c.stroke();
+    c.beginPath(); c.moveTo(-12, 0); c.lineTo(12, 0); c.moveTo(0, -19); c.lineTo(0, 19); c.strokeStyle = 'rgba(255,255,255,.45)'; c.lineWidth = 1; c.stroke();
+    c.globalAlpha = 1;
   }
 
   drawEnemies(game) {
@@ -843,13 +1002,14 @@ export class Renderer {
 
   drawPlayer(game) {
     const p = game.player, c = this.ctx, w = ART.ship.width;
+    this.drawTrail(game);
     if (game.mode === 'dead' || !this.place(p.x, p.y, 200, p.angle)) return;
     c.globalCompositeOperation = 'lighter';
-    this.flames('ship', p.boosting ? 1.45 : .6, 3);
+    this.flames('ship', p.boosting ? 1.45 : .6, 3, this.trailFlame());
     c.globalCompositeOperation = 'source-over';
     let alpha = 1;
     if (p.invulnerable > 0 && game.mode === 'playing') alpha = this.reduced ? .75 : .55 + .45 * Math.abs(Math.sin(game.time * 14));
-    if (!this.art('ship', alpha)) {
+    if (!this.shipArt(alpha)) {
       c.fillStyle = '#7d8790'; c.beginPath(); c.moveTo(74, 0); c.lineTo(-60, -48); c.lineTo(-40, 0); c.lineTo(-60, 48); c.closePath(); c.fill();
     }
     if (p.shield > 1) {
@@ -1040,6 +1200,14 @@ export class Renderer {
       c.beginPath(); c.moveTo(s.x, s.y - r); c.lineTo(s.x + r, s.y); c.lineTo(s.x, s.y + r); c.lineTo(s.x - r, s.y); c.closePath(); c.fill();
       c.globalAlpha = 1;
     }
+    for (const item of game.pickups) {
+      if (item.kind !== 'cosmetic') continue;
+      const s = point(item), r = u * 1.7;
+      c.globalAlpha = .6 + .4 * Math.sin(this.clock * 7);
+      c.fillStyle = rgba('rarity-' + item.rarity, 1);
+      c.beginPath(); c.arc(s.x, s.y, r, 0, TAU); c.fill();
+      c.globalAlpha = 1;
+    }
     for (const enemy of game.enemies) {
       const s = point(enemy);
       c.fillStyle = enemy.leader ? '#ffcc00' : '#ff5a4a';
@@ -1062,9 +1230,10 @@ export class Renderer {
     const cs = Math.cos(angle) * k, sn = Math.sin(angle) * k;
     c.setTransform(cs, sn, -sn, cs, x * this.dpr, (y + bob) * this.dpr);
     c.globalCompositeOperation = 'lighter';
-    this.flames('ship', .9, 1);
+    this.staticTrail(ART.ship.width * 1.15, .7);
+    this.flames('ship', .9, 1, this.trailFlame());
     c.globalCompositeOperation = 'source-over';
-    if (sprite.loaded) c.drawImage(sprite.pick(size * this.dpr), -ART.ship.width / 2, -ART.ship.width * sprite.aspect / 2, ART.ship.width, ART.ship.width * sprite.aspect);
+    if (sprite.loaded) this.shipArt(1, size * this.dpr);
     c.setTransform(1, 0, 0, 1, 0, 0);
   }
 
@@ -1089,6 +1258,7 @@ export class Renderer {
     }
     const c = this.ctx;
     this.updateParticles(dt, game);
+    this.updateTrail(game, dt);
     this.drawRocks(game);
     this.drawMines(game);
     for (const base of game.bases) if (!base.dead) this.drawBase(base);

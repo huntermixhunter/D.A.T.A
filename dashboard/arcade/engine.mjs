@@ -19,10 +19,14 @@ export const SPAWN_RADIUS = 1350;
 export const CAMERA_LEAD = .24;
 // Every fifth sector is a dreadnought fight.
 export const BOSS_EVERY = 5;
-// The cannons fire red lasers until the damage upgrade (Heavy rounds) reaches this level in a run.
-// Fire rate and Split shot never change the color.
-export const LASER_UPGRADE = 'power';
-export const LASER_BLUE_AT = 1;
+// The cannons fire red lasers until each shot deals at least double the stock damage. Heavy rounds
+// and Focusing lenses raise damage; fire rate and Split shot never change the color.
+export const LASER_BLUE_DAMAGE = 2;
+// Focusing lenses, a permanent hangar system, add this share of the shot's damage per level.
+export const LENS_STEP = .25;
+export const shotDamage = (power = 0, lens = 0) => (1 + power) * (1 + lens * LENS_STEP);
+// Late dreadnoughts keep gaps between ring bolts wide enough to fly through.
+const MAX_RING = 40;
 
 export const SHIP = { radius: 24, nose: 74, tail: 69, turn: 7.5, turnEase: 12, cruise: 300, boost: 1.9 };
 export const ENEMIES = {
@@ -86,18 +90,76 @@ export const HANGAR = [
   { id: 'reactor', name: 'Shield reactor', system: 'SHIELDS', detail: '+10 starting shields per level', cost: 180, max: 5, icon: 'shield' },
   { id: 'drive', name: 'Drive tuning', system: 'ENGINES', detail: '+5% flight speed per level', cost: 220, max: 5, icon: 'arrow' },
   { id: 'cannons', name: 'Weapons control', system: 'WEAPONS', detail: '+8% cannon fire rate per level', cost: 200, max: 4, icon: 'burst' },
+  { id: 'lens', name: 'Focusing lenses', system: 'WEAPONS', detail: '+25% cannon damage per level', cost: 260, max: 4, icon: 'lens' },
 ];
 export const hangarCost = (id, level) => Math.round(HANGAR.find(item => item.id === id).cost * (1 + level * .65));
 
+// Rare drops: hull paints and engine trails, kept for good once found. Fighters drop them
+// rarely and dreadnoughts usually. Stock items are always owned.
+export const RARITIES = {
+  rare: { name: 'RARE', color: [80, 160, 255] },
+  epic: { name: 'EPIC', color: [190, 100, 255] },
+  legendary: { name: 'LEGENDARY', color: [255, 190, 50] },
+};
+export const COSMETICS = [
+  { id: 'paint-stock', slot: 'paint', name: 'Factory finish', rarity: 'stock' },
+  { id: 'paint-cobalt', slot: 'paint', name: 'Cobalt', rarity: 'rare', color: [46, 112, 255] },
+  { id: 'paint-ember', slot: 'paint', name: 'Ember', rarity: 'rare', color: [255, 96, 32] },
+  { id: 'paint-jade', slot: 'paint', name: 'Jade', rarity: 'rare', color: [36, 214, 128] },
+  { id: 'paint-rose', slot: 'paint', name: 'Rose', rarity: 'rare', color: [255, 72, 156] },
+  { id: 'paint-amethyst', slot: 'paint', name: 'Amethyst', rarity: 'epic', color: [150, 82, 255] },
+  { id: 'paint-gold', slot: 'paint', name: 'Gold leaf', rarity: 'epic', color: [255, 188, 36] },
+  { id: 'paint-obsidian', slot: 'paint', name: 'Obsidian', rarity: 'epic', color: [44, 48, 64], shade: [92, 96, 122] },
+  { id: 'paint-prism', slot: 'paint', name: 'Prism', rarity: 'legendary', color: 'prism' },
+  { id: 'trail-ion', slot: 'trail', name: 'Ion blue', rarity: 'stock', color: [120, 222, 255] },
+  { id: 'trail-plasma', slot: 'trail', name: 'Plasma green', rarity: 'rare', color: [90, 255, 120] },
+  { id: 'trail-solar', slot: 'trail', name: 'Solar gold', rarity: 'rare', color: [255, 200, 60] },
+  { id: 'trail-inferno', slot: 'trail', name: 'Inferno', rarity: 'rare', color: [255, 90, 40] },
+  { id: 'trail-nebula', slot: 'trail', name: 'Nebula violet', rarity: 'epic', color: [176, 100, 255] },
+  { id: 'trail-rose', slot: 'trail', name: 'Rose', rarity: 'epic', color: [255, 80, 190] },
+  { id: 'trail-white', slot: 'trail', name: 'White hot', rarity: 'epic', color: [240, 246, 255] },
+  { id: 'trail-rainbow', slot: 'trail', name: 'Rainbow', rarity: 'legendary', color: 'prism' },
+];
+export const STOCK_LIVERY = { paint: 'paint-stock', trail: 'trail-ion' };
+export const SLOT_NAMES = { paint: 'HULL PAINT', trail: 'ENGINE TRAIL' };
+export const cosmeticFor = id => COSMETICS.find(item => item.id === id);
+// Chance that a kill drops a rare cache, and the rarity mix by source.
+export const DROP_CHANCE = { chaser: .012, gunner: .02, leader: .05, boss: .8 };
+const RARITY_WEIGHT = { fighter: { rare: 70, epic: 26, legendary: 4 }, boss: { rare: 30, epic: 45, legendary: 25 } };
+
+const whole = (v, max = 1e9) => Number.isFinite(v) ? clamp(Math.floor(v), 0, max) : 0;
+const cleanHangar = raw => Object.fromEntries(HANGAR.map(item => [item.id, whole(raw?.[item.id], item.max)]));
+
+export function cleanLivery(raw) {
+  const found = Array.isArray(raw?.owned) ? raw.owned.filter(id => typeof id === 'string' && cosmeticFor(id) && cosmeticFor(id).rarity !== 'stock') : [];
+  const owned = [...new Set(found)];
+  const equip = slot => {
+    const item = typeof raw?.[slot] === 'string' ? cosmeticFor(raw[slot]) : null;
+    return item && item.slot === slot && (item.rarity === 'stock' || owned.includes(item.id)) ? item.id : STOCK_LIVERY[slot];
+  };
+  return { owned, paint: equip('paint'), trail: equip('trail') };
+}
+
+// A saved run: everything needed to fly on from the start of the sector it reached.
+export function cleanRun(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const wave = whole(raw.wave, 999);
+  if (wave < 1) return null;
+  return {
+    wave, score: whole(raw.score), kills: whole(raw.kills), clearedSector: Math.min(whole(raw.clearedSector, 999), wave - 1),
+    bossKills: whole(raw.bossKills, 999), losses: whole(raw.losses), pulses: whole(raw.pulses, 6), difficulty: difficultyFor(raw.difficulty).id,
+    upgrades: Object.fromEntries(UPGRADES.map(item => [item.id, whole(raw.upgrades?.[item.id], item.max)])),
+  };
+}
+
 export function cleanProfile(value) {
-  const n = (v, max = 1e9) => Number.isFinite(v) ? clamp(Math.floor(v), 0, max) : 0;
   const raw = value && typeof value === 'object' ? value : {};
   return {
-    version: 1, salvage: n(raw.salvage), best: n(raw.best), sector: n(raw.sector, 999),
+    version: 1, salvage: whole(raw.salvage), best: whole(raw.best), sector: whole(raw.sector, 999),
     // Older records tracked sectors reached. Reaching 2 proves that 1 was cleared.
-    clearedSector: Math.max(n(raw.clearedSector, 999), n(raw.sector, 999) - 1),
-    runs: n(raw.runs), sound: raw.sound !== false, difficulty: difficultyFor(raw.difficulty).id,
-    hangar: Object.fromEntries(HANGAR.map(item => [item.id, n(raw.hangar?.[item.id], item.max)])),
+    clearedSector: Math.max(whole(raw.clearedSector, 999), whole(raw.sector, 999) - 1),
+    runs: whole(raw.runs), sound: raw.sound !== false, difficulty: difficultyFor(raw.difficulty).id,
+    hangar: cleanHangar(raw.hangar), livery: cleanLivery(raw.livery), run: cleanRun(raw.run),
   };
 }
 
@@ -119,15 +181,22 @@ function hitsSegment(bullet, target, radius) {
 }
 
 export class Game {
-  constructor({ random = Math.random, hangar = {}, difficulty = DEFAULT_DIFFICULTY } = {}) {
+  constructor({ random = Math.random, hangar = {}, difficulty = DEFAULT_DIFFICULTY, owned = [] } = {}) {
     this.random = random;
-    this.hangar = cleanProfile({ hangar }).hangar;
+    this.hangar = cleanHangar(hangar);
     this.difficulty = difficultyFor(difficulty);
     this.mode = 'ready';
     this.upgrades = Object.fromEntries(UPGRADES.map(item => [item.id, 0]));
+    // Rare drops already found never drop again. Finds from this run are listed in order.
+    this.owned = new Set(owned);
+    this.found = [];
     this.wave = 1;
     this.clearedSector = 0;
     this.bossKills = 0;
+    // A lost ship flies its sector again from this checkpoint, taken as each sector starts.
+    this.losses = 0;
+    this.checkpoint = null;
+    this.retrying = false;
     this.viewRadius = 0;
     this.score = 0;
     this.salvage = 0;
@@ -153,6 +222,27 @@ export class Game {
     this.player = { x: WORLD / 2, y: WORLD / 2, vx: 0, vy: 0, angle: -Math.PI / 2,
       hull: this.maxHull, shield: this.maxShield, energy: 100, invulnerable: 2,
       sinceHit: 10, shotTimer: 0, trigger: false, pulses: 2, boosting: false };
+    // The laser color the pilot has been told about, so a change is announced once.
+    this.shownLaser = this.laser;
+  }
+
+  // Fly on from a saved run: the start of the sector it had reached, with a repaired ship.
+  static resume(record, options = {}) {
+    const run = cleanRun(record);
+    const game = new Game({ ...options, difficulty: run ? run.difficulty : options.difficulty });
+    if (!run) return game;
+    Object.assign(game, { wave: run.wave, score: run.score, kills: run.kills, clearedSector: run.clearedSector, bossKills: run.bossKills, losses: run.losses });
+    Object.assign(game.upgrades, run.upgrades);
+    Object.assign(game.player, { hull: game.maxHull, shield: game.maxShield, pulses: run.pulses });
+    game.shownLaser = game.laser;
+    return game;
+  }
+
+  // The saved form of this run's latest checkpoint.
+  get record() {
+    const mark = this.checkpoint || { score: this.score, kills: this.kills, pulses: this.player.pulses };
+    return { wave: this.wave, score: Math.floor(mark.score), kills: mark.kills, clearedSector: Math.min(this.clearedSector, this.wave - 1),
+      bossKills: this.bossKills, losses: this.losses, pulses: mark.pulses, difficulty: this.difficulty.id, upgrades: { ...this.upgrades } };
   }
 
   get maxHull() { return 100 + this.hangar.armor * 15 + this.upgrades.hull * 25; }
@@ -162,7 +252,14 @@ export class Game {
   get multiplier() { return 1 + Math.min(4, Math.floor(this.combo / 5)); }
   get remaining() { return this.bases.filter(base => !base.dead).length + (this.boss && !this.boss.dead ? 1 : 0); }
   get bossSector() { return this.wave % BOSS_EVERY === 0; }
-  get laser() { return this.upgrades[LASER_UPGRADE] >= LASER_BLUE_AT ? 'blue' : 'red'; }
+  get shotDamage() { return shotDamage(this.upgrades.power, this.hangar.lens); }
+  get laser() { return this.shotDamage >= LASER_BLUE_DAMAGE - 1e-9 ? 'blue' : 'red'; }
+  // Whether one more level of Heavy rounds ('power') or Focusing lenses ('lens') would turn the lasers blue.
+  turnsBlue(id) {
+    if (this.laser === 'blue' || (id !== 'power' && id !== 'lens')) return false;
+    return shotDamage(this.upgrades.power + (id === 'power' ? 1 : 0), this.hangar.lens + (id === 'lens' ? 1 : 0)) >= LASER_BLUE_DAMAGE - 1e-9;
+  }
+  get repairCost() { return Math.round(40 + this.wave * 12); }
   // Escalation: zero in Sector 1 on Pilot, rising every sector at the difficulty's pace.
   get threat() { return this.difficulty.start + (this.wave - 1) * this.difficulty.growth; }
   get maxEnemies() { return Math.round(MAX_ENEMIES * this.difficulty.spawn); }
@@ -223,8 +320,40 @@ export class Game {
       if (distance(mine, p) > 340 && this.bases.every(base => distance(mine, base) > 300)) this.mines.push(mine);
     }
     p.invulnerable = 2;
-    this.emit('sector', { wave: this.wave, boss });
+    this.checkpoint = { score: this.score, kills: this.kills, pulses: p.pulses };
+    // Upgrades and refits between sectors can raise the damage enough for blue lasers.
+    if (this.laser !== this.shownLaser) { this.shownLaser = this.laser; this.emit('laser', { color: this.laser }); }
+    this.emit('sector', { wave: this.wave, boss, retry: this.retrying });
     if (this.boss) this.emit('boss', { x: this.boss.x, y: this.boss.y, level: this.boss.level });
+  }
+
+  // A lost ship flies the same sector again from its start. Upgrades, salvage, and rare drops
+  // are kept; the score returns to its checkpoint, and the ship launches repaired.
+  retrySector() {
+    if (this.mode !== 'dead' || !this.checkpoint) return false;
+    const p = this.player, mark = this.checkpoint;
+    this.losses++;
+    this.score = mark.score; this.kills = mark.kills; this.combo = 0; this.comboTime = 0;
+    Object.assign(p, { hull: this.maxHull, shield: this.maxShield, energy: 100, pulses: mark.pulses, vx: 0, vy: 0,
+      sinceHit: 10, shotTimer: 0, trigger: false, boosting: false });
+    this.mode = 'playing';
+    this.retrying = true; this.spawnSector(); this.retrying = false;
+    return true;
+  }
+
+  // A hangar system bought mid-run also equips the ship in flight.
+  refit(hangar) {
+    const before = this.maxHull;
+    this.hangar = cleanHangar(hangar);
+    if (this.mode !== 'dead') this.player.hull = clamp(this.player.hull + Math.max(0, this.maxHull - before), 0, this.maxHull);
+    this.player.shield = Math.min(this.player.shield, this.maxShield);
+  }
+
+  // Field repair between sectors: a full hull, paid for in salvage by the caller.
+  repair() {
+    if (this.mode !== 'upgrade' || this.player.hull >= this.maxHull) return false;
+    this.player.hull = this.maxHull;
+    return true;
   }
 
   makeBase(x, y) {
@@ -326,7 +455,7 @@ export class Game {
   }
 
   fire() {
-    const p = this.player, damage = 1 + this.upgrades.power;
+    const p = this.player, damage = this.shotDamage;
     for (let lane = -this.upgrades.spread; lane <= this.upgrades.spread; lane++) {
       const a = p.angle + lane * .13;
       this.shoot(p.x + Math.cos(a) * SHIP.nose, p.y + Math.sin(a) * SHIP.nose, a, 1000, 'player', damage, 'bolt', p.vx, p.vy);
@@ -344,7 +473,10 @@ export class Game {
     if (credited) {
       this.kills++;
       points = this.addScore(ENEMIES[enemy.kind].score + (enemy.leader ? 300 : 0));
-      this.pickups.push({ id: this.nextId++, x: enemy.x, y: enemy.y, kind: this.random() < .1 ? 'repair' : 'salvage', amount: 12, life: 28 });
+      // One draw decides the drop: a repair kit, or salvage that now and then comes with a rare cache.
+      const roll = this.random();
+      this.pickups.push({ id: this.nextId++, x: enemy.x, y: enemy.y, kind: roll < .1 ? 'repair' : 'salvage', amount: 12, life: 28 });
+      if (roll >= .1 && roll < .1 + DROP_CHANCE[enemy.leader ? 'leader' : enemy.kind]) this.dropCosmetic(enemy.x, enemy.y, 'fighter');
       if (enemy.leader) this.emit('leader', { x: enemy.x, y: enemy.y });
     }
     if (enemy.leader) {
@@ -352,6 +484,28 @@ export class Game {
       for (const wing of this.enemies) if (wing.formation === formation) wing.formation = 0;
     }
     this.emit('explosion', { x: enemy.x, y: enemy.y, size: 36, kind: enemy.kind, points });
+  }
+
+  // A rare cache holds one hull paint or engine trail the pilot has not found yet.
+  dropCosmetic(x, y, source) {
+    const waiting = new Set(this.pickups.filter(item => item.kind === 'cosmetic').map(item => item.item));
+    const pool = COSMETICS.filter(item => item.rarity !== 'stock' && !this.owned.has(item.id) && !waiting.has(item.id));
+    if (!pool.length) return null;
+    const weights = RARITY_WEIGHT[source] || RARITY_WEIGHT.fighter;
+    let roll = this.random() * pool.reduce((sum, item) => sum + weights[item.rarity], 0);
+    const item = pool.find(entry => (roll -= weights[entry.rarity]) < 0) || pool[pool.length - 1];
+    this.pickups.push({ id: this.nextId++, x, y, kind: 'cosmetic', item: item.id, rarity: item.rarity, amount: 0, life: 45 });
+    this.emit('drop', { x, y, item: item.id, rarity: item.rarity, source });
+    return item.id;
+  }
+
+  collect(item) {
+    const p = this.player;
+    if (item.kind === 'repair') p.hull = Math.min(this.maxHull, p.hull + item.amount);
+    else if (item.kind === 'cosmetic') { this.owned.add(item.item); this.found.push(item.item); }
+    else this.reward(item.amount);
+    item.life = 0;
+    this.emit('pickup', { kind: item.kind, x: item.x, y: item.y, amount: item.amount, item: item.item, rarity: item.rarity });
   }
 
   hitBase(base, pod, amount) {
@@ -440,6 +594,7 @@ export class Game {
     const points = this.addScore(5000 * boss.level);
     this.reward(150 + boss.level * 75);
     this.emit('bossDown', { x: boss.x, y: boss.y, angle: boss.angle, level: boss.level, points });
+    if (this.random() < DROP_CHANCE.boss) this.dropCosmetic(boss.x, boss.y, 'boss');
   }
 
   breakRock(rock, credited = true) {
@@ -536,7 +691,7 @@ export class Game {
 
   chooseUpgrade(id) {
     if (this.mode !== 'upgrade' || !this.choices.includes(id)) return false;
-    const laser = this.laser, afterBoss = this.bossSector;
+    const afterBoss = this.bossSector;
     if (id === 'repair') { this.player.hull = this.maxHull; this.reward(60); }
     else {
       const item = UPGRADES.find(upgrade => upgrade.id === id);
@@ -553,7 +708,6 @@ export class Game {
     this.wave++;
     this.mode = 'playing';
     this.choices = [];
-    if (this.laser !== laser) this.emit('laser', { color: this.laser });
     this.spawnSector();
     return true;
   }
@@ -561,6 +715,8 @@ export class Game {
   finishSector() {
     if (this.mode !== 'playing' || this.remaining !== 0) return;
     const boss = this.bossSector;
+    // The tractor beam recovers any rare cache still drifting, including the dreadnought's.
+    for (const item of this.pickups) if (item.kind === 'cosmetic' && item.life > 0) this.collect(item);
     this.clearedSector = this.wave;
     this.reward(75 + this.wave * 15 + (boss ? 100 : 0));
     this.score += Math.round((1500 + Math.max(0, Math.floor(180 - this.sectorTime)) * 10) * this.difficulty.score);
@@ -806,7 +962,7 @@ export class Game {
   }
 
   bossRing(boss) {
-    const count = 14 + boss.level * 4 + (boss.phase === 2 ? 6 : 0);
+    const count = Math.min(MAX_RING, 14 + boss.level * 4 + (boss.phase === 2 ? 6 : 0));
     const speed = Math.min(360, 235 + boss.level * 15) * this.difficulty.bullet, offset = this.random() * TAU, damage = this.enemyDamage(12);
     for (let i = 0; i < count; i++) {
       const a = offset + i * TAU / count;
@@ -875,12 +1031,7 @@ export class Game {
         item.x = wrap(item.x + delta(p.x, item.x) / (d || 1) * speed * dt);
         item.y = wrap(item.y + delta(p.y, item.y) / (d || 1) * speed * dt);
       }
-      if (d < 38 && this.mode === 'playing') {
-        if (item.kind === 'repair') p.hull = Math.min(this.maxHull, p.hull + item.amount);
-        else this.reward(item.amount);
-        item.life = 0;
-        this.emit('pickup', { kind: item.kind, x: item.x, y: item.y, amount: item.amount });
-      }
+      if (d < 38 && this.mode === 'playing') this.collect(item);
     }
   }
 }
