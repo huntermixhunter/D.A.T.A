@@ -156,6 +156,41 @@ body.theme-terminal .data-btn.active {
   box-shadow: none;
 }
 
+/* ── Nav buttons option: Settings > Appearance > Customize TERMINAL > Nav buttons ──
+   Default (no attribute): color-coded, each button in its own hue.
+   data-nav-style="single": every button in Nav color.  "plain": the hairline rows above.
+   The customizer sets body[data-nav-style] and --nav-color; neither touches the chat panes. */
+body.theme-terminal {
+  --nav-color: var(--data-orange);
+  --nav-on: var(--min-on-accent);
+}
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn {
+  --nav-hue: var(--data-orange);
+  --nav-ink: var(--min-on-accent);
+  color: var(--nav-hue);
+  background: color-mix(in srgb, var(--nav-hue) 7%, transparent);
+  border-left-color: color-mix(in srgb, var(--nav-hue) 45%, transparent);
+}
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.yellow { --nav-hue: var(--t-amber);  --nav-ink: #000000; }
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.blue   { --nav-hue: var(--t-sky);    --nav-ink: #000000; }
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.purple { --nav-hue: var(--t-violet); --nav-ink: #000000; }
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.teal   { --nav-hue: var(--t-cyan);   --nav-ink: #000000; }
+body.theme-terminal[data-nav-style="single"] #sidebar-navigation .data-btn.data-btn {
+  --nav-hue: var(--nav-color);
+  --nav-ink: var(--nav-on);
+}
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn:hover {
+  color: var(--nav-hue);
+  background: color-mix(in srgb, var(--nav-hue) 16%, transparent);
+  border-left-color: var(--nav-hue);
+}
+body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.active {
+  color: var(--nav-ink);
+  background: var(--nav-hue);
+  border-left-color: var(--nav-hue);
+  font-weight: 700;
+}
+
 /* ── Chips and pills: square, outlined ── */
 body.theme-terminal .data-btn-sm,
 body.theme-terminal .pill,

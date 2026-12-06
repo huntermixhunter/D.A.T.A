@@ -23,6 +23,8 @@ const COLOR_FIELDS = [
   { id: 'text', label: 'Text', vars: ['--data-text', '--p-ink', '--ink-1', '--ink-2', '--ink-3', '--min-text2'] },
   { id: 'dim', label: 'Muted text', vars: ['--data-text-dim', '--p-muted', '--ink-4', '--ink-5', '--ink-6'] },
   { id: 'accent', label: 'Accent', vars: ['--data-orange', '--p-accent', '--data-blue2'] },
+  // Terminal only: colors just the sidebar nav buttons, never the chat panes.
+  { id: 'nav', label: 'Nav color', vars: ['--nav-color'], themes: ['terminal'] },
 ];
 const RAISED_VARS = ['--min-surface2', '--min-surface3', '--surf-raised', '--surf-ctl-hi', '--surf-track', '--p-raised'];
 const ACCENT_RGB_VARS = ['--accent-rgb', '--min-accent-rgb', '--p-rgb'];
@@ -42,6 +44,10 @@ const FONT_FIELDS = [
   { id: 'fontMono', label: 'Code and numbers font', variable: '--font-mono' },
 ];
 const FONT_VALUES = new Set(FONTS.map(([value]) => value).filter(Boolean));
+// Terminal only: how the sidebar nav buttons are drawn. '' is the theme default (color-coded).
+const NAV_STYLES = [['', 'Color-coded'], ['single', 'One color (Nav color)'], ['plain', 'Plain rows']];
+const CHOICE_FIELDS = [{ id: 'navStyle', label: 'Nav buttons', options: NAV_STYLES, themes: ['terminal'] }];
+const shownFor = (f, theme) => !f.themes || f.themes.includes(theme);
 let custom = {};           // this profile's overrides, keyed by theme then field id
 const applied = new Set(); // properties the customizer has set inline on <body>
 
@@ -81,6 +87,7 @@ function sanitize(entry) {
     if (typeof value === 'string' && /^#[0-9a-f]{6}$/.test(value)) clean[f.id] = value;
   }
   for (const f of FONT_FIELDS) if (FONT_VALUES.has(entry[f.id])) clean[f.id] = entry[f.id];
+  for (const f of CHOICE_FIELDS) if (f.options.some(([v]) => v && v === entry[f.id])) clean[f.id] = entry[f.id];
   return clean;
 }
 function loadCustom() {
@@ -121,6 +128,8 @@ function applyCustom(theme) {
   }
   if (o.bg) setVar('color-scheme', luminance(o.bg) > 0.45 ? 'light' : 'dark');
   for (const f of FONT_FIELDS) if (o[f.id]) setVar(f.variable, o[f.id]);
+  if (o.navStyle) document.body.dataset.navStyle = o.navStyle; else delete document.body.dataset.navStyle;
+  if (o.nav) setVar('--nav-on', luminance(o.nav) > 0.4 ? '#000000' : '#ffffff');
 }
 // Read the active theme's own values with the overrides lifted for a moment.
 function themeDefaults() {
@@ -156,11 +165,19 @@ function syncCustomizer() {
   for (const f of COLOR_FIELDS) {
     const row = root.querySelector('[data-field="' + f.id + '"]');
     if (!row) continue;
+    row.hidden = !shownFor(f, theme);
     const value = o[f.id] || defaults[f.id];
     const swatch = row.querySelector('input[type="color"]');
     const hex = row.querySelector('.theme-custom-hex');
     if (swatch.value !== value) swatch.value = value;
     if (document.activeElement !== hex) hex.value = value;
+    row.classList.toggle('is-custom', Boolean(o[f.id]));
+  }
+  for (const f of CHOICE_FIELDS) {
+    const row = root.querySelector('[data-field="' + f.id + '"]');
+    if (!row) continue;
+    row.hidden = !shownFor(f, theme);
+    row.querySelector('select').value = o[f.id] || '';
     row.classList.toggle('is-custom', Boolean(o[f.id]));
   }
   for (const f of FONT_FIELDS) {
@@ -210,6 +227,14 @@ function buildCustomizer() {
       hex.value = swatch.value; // normalized on success, reverted on a bad entry
     });
     node.append(swatch, hex);
+  }
+  for (const f of CHOICE_FIELDS) {
+    const node = row(f.id, f.label);
+    const select = document.createElement('select');
+    select.id = 'theme-custom-' + f.id;
+    for (const [value, label] of f.options) select.add(new Option(label, value));
+    select.addEventListener('change', () => setField(f.id, select.value));
+    node.append(select);
   }
   for (const f of FONT_FIELDS) {
     const node = row(f.id, f.label);
