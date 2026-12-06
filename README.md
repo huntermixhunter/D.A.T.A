@@ -13,6 +13,13 @@ standing orders (cron-scheduled AI tasks), and live system vitals.
 
 Everything runs on your machine. No online account is required and no telemetry is collected.
 
+## Demo
+
+[![Watch the D.A.T.A dashboard tour on YouTube](docs/images/demo-video.jpg)](https://www.youtube.com/watch?v=LzzKZVD_axY)
+
+**[Watch the full dashboard tour (5:36)](https://www.youtube.com/watch?v=LzzKZVD_axY)**: AI providers, projects,
+memory, the crew, and automation, walked through end to end.
+
 ![D.A.T.A in the Terminal theme](docs/images/theme-terminal.png)
 
 ## Highlights
