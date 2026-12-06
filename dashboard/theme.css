@@ -7160,6 +7160,7 @@ body[data-marketplace-preview].vitals-preview [data-sidebar-item="remote-access"
   line-height: 1.3;
   color: var(--data-text);
 }
+.theme-custom-row[hidden] { display: none; }
 .theme-custom-row > label {
   flex: 1 1 96px;
   min-width: 0;
