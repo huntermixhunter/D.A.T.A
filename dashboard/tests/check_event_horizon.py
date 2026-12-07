@@ -34,7 +34,7 @@ def run_flow(page, base, out, checks):
     frame = ready(page, base)
     # A brand-new profile with no Void Patrol progress can wear Event Horizon right away.
     assert page.evaluate("localStorage.getItem('data-void-patrol-v1:arcade-preview')") is None
-    assert page.evaluate('currentTheme()') == 'minimal', 'Minimal stays the default selection'
+    assert page.evaluate('currentTheme()') == 'terminal', 'Terminal is the default selection'
     page.evaluate("showPanel('chat'); openSettings();")
     button = page.locator('[data-theme="event-horizon"]')
     expect(button).to_be_enabled()
@@ -49,12 +49,12 @@ def run_flow(page, base, out, checks):
     page.evaluate('closeSettings()')
     checks.append('available on a fresh profile with no arcade progress; selected from Settings > Appearance and saved')
 
-    # The theme toggle cycles through all three themes.
+    # The theme toggle cycles through all four themes and lands back on Event Horizon.
     seen = []
-    for _ in range(3):
+    for _ in range(4):
         page.evaluate('toggleTheme()'); seen.append(page.evaluate('currentTheme()'))
-    assert seen == ['minimal', 'cyber', 'event-horizon'], seen
-    checks.append('the header theme toggle cycles Minimal, Cyber, and Event Horizon')
+    assert seen == ['minimal', 'terminal', 'cyber', 'event-horizon'], seen
+    checks.append('the header theme toggle cycles Minimal, Terminal, Cyber, and Event Horizon')
 
     # The arcade no longer carries any unlock or reward interface; clearing Sector 1 is an ordinary clear.
     page.evaluate("showPanel('arcade')")
@@ -65,7 +65,7 @@ def run_flow(page, base, out, checks):
     frame.locator('#launch').click()
     flight.evaluate(CLEAR)
     expect(frame.locator('#upgrade-screen')).to_be_visible(timeout=6000)
-    expect(frame.locator('#upgrade-title')).to_have_text('Choose one system upgrade')
+    expect(frame.locator('#upgrade-title')).to_have_text('Refit and choose an upgrade')
     assert page.evaluate('currentTheme()') == 'event-horizon'
     page.screenshot(path=str(out / 'arcade-in-event-horizon.png'))
     frame.locator('.upgrade-card').first.click()
@@ -92,7 +92,7 @@ def run_flow(page, base, out, checks):
     ready(page, base)
     page.wait_for_function("currentTheme() === 'event-horizon'")
     page.evaluate("_activeCaptain = 'theme-test-second'; ArcadeHost.reset();")
-    assert page.evaluate('currentTheme()') == 'minimal'
+    assert page.evaluate('currentTheme()') == 'terminal', 'a new profile starts on the Terminal default'
     assert page.evaluate("applyTheme('event-horizon')") is True, 'a second profile can choose it immediately too'
     page.evaluate("applyTheme('cyber')")
     page.evaluate("_activeCaptain = 'arcade-preview'; ArcadeHost.reset();")

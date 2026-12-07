@@ -107,6 +107,7 @@ body.theme-terminal .panel::before,
 body.theme-terminal .panel::after,
 body.theme-terminal .panel-header::after { display: none; }
 body.theme-terminal .vital-value { text-shadow: none; }
+body.theme-terminal .vital-value.yellow { color: var(--data-orange); }
 body.theme-terminal .alert-dot.green { box-shadow: none; animation: term-blink 1.6s steps(2, jump-none) infinite; }
 @keyframes term-blink { 50% { opacity: 0.35; } }
 body.theme-terminal .msd { --msd-accent-rgb: var(--min-accent-rgb); }
@@ -157,28 +158,25 @@ body.theme-terminal .data-btn.active {
 }
 
 /* ── Nav buttons option: Settings > Appearance > Customize TERMINAL > Nav buttons ──
-   Default (no attribute): color-coded, each button in its own hue.
-   data-nav-style="single": every button in Nav color.  "plain": the hairline rows above.
+   Default (no attribute): every button in Nav color, which is the accent green.
+   data-nav-style="coded": each button in its own hue.  "plain": the hairline rows above.
    The customizer sets body[data-nav-style] and --nav-color; neither touches the chat panes. */
 body.theme-terminal {
   --nav-color: var(--data-orange);
   --nav-on: var(--min-on-accent);
 }
 body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn {
-  --nav-hue: var(--data-orange);
-  --nav-ink: var(--min-on-accent);
+  --nav-hue: var(--nav-color);
+  --nav-ink: var(--nav-on);
   color: var(--nav-hue);
   background: color-mix(in srgb, var(--nav-hue) 7%, transparent);
   border-left-color: color-mix(in srgb, var(--nav-hue) 45%, transparent);
 }
-body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.yellow { --nav-hue: var(--t-amber);  --nav-ink: #000000; }
-body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.blue   { --nav-hue: var(--t-sky);    --nav-ink: #000000; }
-body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.purple { --nav-hue: var(--t-violet); --nav-ink: #000000; }
-body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn.teal   { --nav-hue: var(--t-cyan);   --nav-ink: #000000; }
-body.theme-terminal[data-nav-style="single"] #sidebar-navigation .data-btn.data-btn {
-  --nav-hue: var(--nav-color);
-  --nav-ink: var(--nav-on);
-}
+body.theme-terminal[data-nav-style="coded"] #sidebar-navigation .data-btn        { --nav-hue: var(--data-orange); --nav-ink: var(--min-on-accent); }
+body.theme-terminal[data-nav-style="coded"] #sidebar-navigation .data-btn.yellow { --nav-hue: var(--t-amber);  --nav-ink: #000000; }
+body.theme-terminal[data-nav-style="coded"] #sidebar-navigation .data-btn.blue   { --nav-hue: var(--t-sky);    --nav-ink: #000000; }
+body.theme-terminal[data-nav-style="coded"] #sidebar-navigation .data-btn.purple { --nav-hue: var(--t-violet); --nav-ink: #000000; }
+body.theme-terminal[data-nav-style="coded"] #sidebar-navigation .data-btn.teal   { --nav-hue: var(--t-cyan);   --nav-ink: #000000; }
 body.theme-terminal:not([data-nav-style="plain"]) #sidebar-navigation .data-btn:hover {
   color: var(--nav-hue);
   background: color-mix(in srgb, var(--nav-hue) 16%, transparent);
@@ -264,6 +262,80 @@ body.theme-terminal .settings-close {
 }
 body.theme-terminal .settings-close:hover { color: var(--data-text); border-color: var(--data-text-dim); }
 
+/* ── Computer Cores: neutral black cards, one green rail, no navy ──
+   The base .docs-project-card hardcodes a navy fill, navy border, blue-grey
+   path text and an orange glow. Terminal swaps those for the theme tokens. */
+body.theme-terminal .docs-project-card {
+  background: var(--min-surface);
+  border: 1px solid var(--min-border);
+  border-left: 2px solid color-mix(in srgb, var(--data-orange) 55%, transparent);
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  transform: none;
+  transition: border-color .12s, background .12s;
+}
+body.theme-terminal .docs-project-card:hover,
+body.theme-terminal .docs-project-card:focus-visible {
+  background: var(--min-surface2);
+  border-color: var(--min-scroll-hi);
+  border-left-color: var(--data-orange);
+  box-shadow: none;
+  transform: none;
+  outline: none;
+}
+body.theme-terminal .docs-card-icon { color: var(--data-orange); }
+body.theme-terminal .docs-card-name {
+  color: var(--data-text);
+  letter-spacing: .05em;
+}
+body.theme-terminal .docs-project-card:hover .docs-card-name { color: var(--data-orange); }
+body.theme-terminal .docs-card-path { color: var(--data-text-dim); }
+body.theme-terminal .docs-hint,
+body.theme-terminal .docs-empty { color: var(--data-text-dim); }
+body.theme-terminal .docs-path-label { color: var(--data-text-dim); letter-spacing: .08em; }
+
+/* Ship's Computer / Neural Matrix card view uses the same neutral frame */
+body.theme-terminal .matrix-file-card { border-radius: var(--radius-sm); border-color: var(--min-border); }
+body.theme-terminal .matrix-file-kind { color: var(--data-orange); }
+body.theme-terminal #panel-matrix .matrix-card-grid,
+body.theme-terminal .matrix-file-content { background: var(--data-bg); }
+
+/* Sub-tabs: square, hairline, accent only on the active tab */
+body.theme-terminal .matrix-tab { border-radius: 0; border-color: var(--min-border); letter-spacing: .1em; }
+body.theme-terminal .matrix-tab:hover { color: var(--data-orange); border-color: var(--min-scroll-hi); }
+body.theme-terminal .matrix-tab.active {
+  background: var(--data-bg);
+  color: var(--data-orange);
+  border-color: var(--data-orange);
+}
+body.theme-terminal .matrix-tab-add {
+  border-radius: 0;
+  border-color: var(--min-border);
+  color: var(--data-text-dim);
+}
+body.theme-terminal .matrix-tab-add:hover { color: var(--data-orange); border-color: var(--data-orange); background: transparent; }
+
+/* One accent in the panel header and toolbars: the sky, amber and teal chips
+   become the same green outline. Red (destructive) and green stay as they are. */
+body.theme-terminal #panel-matrix .pill.blue,
+body.theme-terminal #panel-matrix .pill.yellow,
+body.theme-terminal #panel-matrix .pill.teal,
+body.theme-terminal #panel-matrix .pill.purple {
+  color: var(--data-orange);
+  border-color: rgba(var(--min-accent-rgb), 0.45);
+}
+body.theme-terminal #panel-matrix .data-btn-sm.yellow,
+body.theme-terminal #panel-matrix .data-btn-sm.blue,
+body.theme-terminal #panel-matrix .data-btn-sm.teal {
+  color: var(--data-orange);
+  border-color: rgba(var(--min-accent-rgb), 0.4);
+}
+body.theme-terminal #panel-matrix .data-btn-sm:hover {
+  background: color-mix(in srgb, var(--data-orange) 14%, transparent);
+  border-color: var(--data-orange);
+}
+body.theme-terminal #panel-matrix .computer-breadcrumb { color: var(--data-text-dim); }
+
 /* ── Scrollbars and selection ── */
 body.theme-terminal ::-webkit-scrollbar { width: 8px; height: 8px; }
 body.theme-terminal ::-webkit-scrollbar-thumb { border-radius: 0; border: 2px solid var(--data-bg); }
@@ -271,3 +343,4 @@ body.theme-terminal ::selection { background: var(--data-orange); color: var(--m
 
 /* The Settings theme customizer styles live in theme.css, so they load even
    when a bridge started before this file was added does not serve it. */
+

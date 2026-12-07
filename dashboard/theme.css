@@ -2490,6 +2490,17 @@ button.matrix-file-card:hover,
   margin-top: -3px;
 }
 
+/* Divider between split chat panes: one shared 1px line. With two or more panes the grid gutter
+   shrinks to 1px and the wrapper behind it takes the divider color; each pane paints the old
+   background over itself, so only the gutter shows. Color is the theme's frame border (--min-border),
+   overridable per theme with --pane-divider. Event Horizon is skipped: its panes are transparent
+   over the starfield. To drop the divider, delete these two rules. */
+body:not(.theme-event-horizon) .chats-wrapper.chats-reorderable {
+  gap: 1px;
+  background: var(--pane-divider, var(--min-border, color-mix(in srgb, var(--data-text-dim) 35%, var(--data-bg))));
+}
+body:not(.theme-event-horizon) .chats-wrapper.chats-reorderable > .chat-pane { background: var(--surf-media); }
+
 /* Individual chat pane */
 .chat-pane {
   display: flex;

@@ -2793,18 +2793,84 @@ let matrixLinks = [];
 let matrixZoom = null;
 let matrixSvg = null;
 
-const TYPE_COLOR = {
-  core:      '#FF9900',   // root folder
-  folder:    '#FC6600',   // subfolders
-  memory:    '#FFCC00',   // .md .db
-  skill:     '#99AAFF',   // .py .js .html .css
-  knowledge: '#44FF99',   // .txt
-  system:    '#CC88FF',   // .yaml .env .json
-  audio:     '#FF88CC',   // .mp3 .wav .rpp
-  archive:   '#888888',   // .zip
-  file:      '#555577',   // unknown
-  crew:      '#00CCFF',   // bridge crew officers
+// Graph palettes. CLASSIC is the original look and applies to every theme
+// except Terminal, which gets one phosphor green plus a few quiet accents
+// and neutral greys (no navy backgrounds or blue-grey links).
+const GRAPH_CLASSIC = {
+  type: {
+    core:      '#FF9900',   // root folder
+    folder:    '#FC6600',   // subfolders
+    memory:    '#FFCC00',   // .md .db
+    skill:     '#99AAFF',   // .py .js .html .css
+    knowledge: '#44FF99',   // .txt
+    system:    '#CC88FF',   // .yaml .env .json
+    audio:     '#FF88CC',   // .mp3 .wav .rpp
+    archive:   '#888888',   // .zip
+    file:      '#555577',   // unknown
+    crew:      '#00CCFF',   // bridge crew officers
+  },
+  // Ship's Computer file browser
+  computer: {
+    core: '#FF9900', folder: '#FFCC00', file: '#9999FF',
+    memory: '#CC88FF', skill: '#44FF88', system: '#4488FF',
+    audio: '#FF88AA', archive: '#FF4444', knowledge: '#99CCFF',
+  },
+  bg: '#020208', bgFlat: '#050505',
+  arrow: '#2a2a4a', miniLink: '#2a2a4a',
+  link: ['#3a3a5a', '#252535', '#181825'],   // heavy, medium, light
+  docsLink: '#FF990033', computerLink: '#222',
+  docsHub: '#FF9900', docsNode: '#FFCC00', docsLabel: '#9a9aae',
+  computerHubLabel: '#FFCC00', computerLabel: '#666',
+  legendBg: 'rgba(2,2,8,0.85)', legendEdge: '#1a1a2a',
+  legend: {
+    core: '#FF9900', folder: '#FC6600', memory: '#FFCC00', skill: '#99AAFF',
+    knowledge: '#44FF99', system: '#CC88FF', audio: '#FF88CC',
+  },
 };
+const GRAPH_TERMINAL = {
+  type: {
+    core:      '#4ade80',
+    folder:    '#22c55e',
+    memory:    '#fbbf24',
+    skill:     '#7dd3fc',
+    knowledge: '#5eead4',
+    system:    '#c4b5fd',
+    audio:     '#f9a8d4',
+    archive:   '#6e6e6e',
+    file:      '#3b3b3b',
+    crew:      '#5eead4',
+  },
+  computer: {
+    core: '#4ade80', folder: '#22c55e', file: '#b8b8b8',
+    memory: '#fbbf24', skill: '#7dd3fc', system: '#c4b5fd',
+    audio: '#f9a8d4', archive: '#f87171', knowledge: '#5eead4',
+  },
+  bg: '#000000', bgFlat: '#000000',
+  arrow: '#3b3b3b', miniLink: '#2b2b2b',
+  link: ['#3b3b3b', '#2b2b2b', '#1f1f1f'],
+  docsLink: '#22c55e55', computerLink: '#2b2b2b',
+  docsHub: '#4ade80', docsNode: '#22c55e', docsLabel: '#b8b8b8',
+  computerHubLabel: '#4ade80', computerLabel: '#6e6e6e',
+  legendBg: 'rgba(0,0,0,0.9)', legendEdge: '#1f1f1f',
+  legend: {
+    core: '#4ade80', folder: '#22c55e', memory: '#fbbf24', skill: '#7dd3fc',
+    knowledge: '#5eead4', system: '#c4b5fd', audio: '#f9a8d4',
+  },
+};
+function graphTheme() {
+  return document.body && document.body.classList.contains('theme-terminal')
+    ? GRAPH_TERMINAL : GRAPH_CLASSIC;
+}
+// TYPE_COLOR stays a plain object so the many `TYPE_COLOR[d.type]` reads and
+// Object.entries() calls keep working; it is re-synced whenever the theme
+// class on <body> changes. Graphs already on screen repaint on their next draw.
+const TYPE_COLOR = Object.assign({}, GRAPH_CLASSIC.type);
+function syncGraphPalette() { Object.assign(TYPE_COLOR, graphTheme().type); }
+syncGraphPalette();
+if (document.body) {
+  new MutationObserver(syncGraphPalette)
+    .observe(document.body, { attributes: true, attributeFilter: ['class'] });
+}
 
 // Hub nodes are the cluster centres — larger, pinned loosely to sectors
 const SEED_NODES = [
@@ -3012,7 +3078,7 @@ function renderMainMatrix() {
     .append('svg')
     .attr('width', '100%')
     .attr('height', '100%')
-    .style('background', '#020208');
+    .style('background', graphTheme().bg);
 
   const defs = matrixSvg.append('defs');
 
@@ -3037,7 +3103,7 @@ function renderMainMatrix() {
     .attr('orient', 'auto')
     .append('path')
     .attr('d', 'M0,-4L8,0L0,4')
-    .attr('fill', '#2a2a4a');
+    .attr('fill', graphTheme().arrow);
 
   // Zoomable canvas
   const canvas = matrixSvg.append('g').attr('class', 'canvas');
@@ -3061,7 +3127,7 @@ function renderMainMatrix() {
     .data(matrixLinks)
     .enter().append('path')
     .attr('fill', 'none')
-    .attr('stroke', d => d.w > 2 ? '#3a3a5a' : d.w > 1 ? '#252535' : '#181825')
+    .attr('stroke', d => { const L = graphTheme().link; return d.w > 2 ? L[0] : d.w > 1 ? L[1] : L[2]; })
     .attr('stroke-width', d => d.w * 0.9)
     .attr('stroke-opacity', d => d.w > 2 ? 0.9 : d.w > 1 ? 0.7 : 0.45)
     .attr('marker-end', d => d.w < 1 ? 'url(#arrow)' : null);
@@ -3209,14 +3275,15 @@ function clearHighlight(nodeSel, linkSel) {
 }
 
 function addMatrixLegend(svg, w) {
+  const LC = graphTheme().legend;
   const entries = [
-    ['core',      '#FF9900', 'ROOT FOLDER'],
-    ['folder',    '#FC6600', 'FOLDER'],
-    ['memory',    '#FFCC00', '.md / .db'],
-    ['skill',     '#99AAFF', '.py / .js / .html'],
-    ['knowledge', '#44FF99', '.txt'],
-    ['system',    '#CC88FF', '.yaml / .env / .json'],
-    ['audio',     '#FF88CC', '.mp3 / .wav'],
+    ['core',      LC.core,      'ROOT FOLDER'],
+    ['folder',    LC.folder,    'FOLDER'],
+    ['memory',    LC.memory,    '.md / .db'],
+    ['skill',     LC.skill,     '.py / .js / .html'],
+    ['knowledge', LC.knowledge, '.txt'],
+    ['system',    LC.system,    '.yaml / .env / .json'],
+    ['audio',     LC.audio,     '.mp3 / .wav'],
   ];
 
   const leg = svg.append('g')
@@ -3225,8 +3292,8 @@ function addMatrixLegend(svg, w) {
 
   leg.append('rect')
     .attr('width', 160).attr('height', entries.length * 18 + 14)
-    .attr('rx', 4).attr('fill', 'rgba(2,2,8,0.85)')
-    .attr('stroke', '#1a1a2a').attr('stroke-width', 1);
+    .attr('rx', 4).attr('fill', graphTheme().legendBg)
+    .attr('stroke', graphTheme().legendEdge).attr('stroke-width', 1);
 
   entries.forEach(([type, color, label], i) => {
     const row = leg.append('g').attr('transform', `translate(8, ${i * 18 + 12})`);
@@ -3253,7 +3320,7 @@ function renderMiniMatrix() {
   const ids = new Set(miniNodes.map(n => n.id));
   const miniLinks = SEED_LINKS.filter(l => ids.has(l.source) && ids.has(l.target) && l.w >= 2).map(l => ({...l}));
 
-  const svg = d3.select('#mini-matrix').append('svg').attr('width', '100%').attr('height', '100%').style('background', '#020208');
+  const svg = d3.select('#mini-matrix').append('svg').attr('width', '100%').attr('height', '100%').style('background', graphTheme().bg);
   const canvas = svg.append('g');
 
   const zoom = d3.zoom().scaleExtent([0.2, 8]).on('zoom', e => canvas.attr('transform', e.transform));
@@ -3261,7 +3328,7 @@ function renderMiniMatrix() {
 
   const linkSel = canvas.append('g').selectAll('line')
     .data(miniLinks).enter().append('line')
-    .attr('stroke', '#2a2a4a').attr('stroke-width', 1).attr('stroke-opacity', 0.7);
+    .attr('stroke', graphTheme().miniLink).attr('stroke-width', 1).attr('stroke-opacity', 0.7);
 
   const nodeSel = canvas.append('g').selectAll('g')
     .data(miniNodes).enter().append('g')
@@ -3413,7 +3480,7 @@ function renderProjectMiniMatrix(projectNodes, rootPath) {
 
   const svg = d3.select('#mini-matrix').append('svg')
     .attr('width', '100%').attr('height', '100%')
-    .style('background', '#020208');
+    .style('background', graphTheme().bg);
   const canvas = svg.append('g');
 
   const zoom = d3.zoom().scaleExtent([0.2, 8]).on('zoom', e => canvas.attr('transform', e.transform));
@@ -3421,7 +3488,7 @@ function renderProjectMiniMatrix(projectNodes, rootPath) {
 
   const linkSel = canvas.append('g').selectAll('line')
     .data(links).enter().append('line')
-    .attr('stroke', '#2a2a4a').attr('stroke-width', 0.8).attr('stroke-opacity', 0.7);
+    .attr('stroke', graphTheme().miniLink).attr('stroke-width', 0.8).attr('stroke-opacity', 0.7);
 
   const nodeSel = canvas.append('g').selectAll('g')
     .data(nodes).enter().append('g')
@@ -4229,7 +4296,7 @@ function renderDocsGraph() {
 
   docsSvg = d3.select(container).append('svg')
     .attr('width', '100%').attr('height', '100%')
-    .style('background', '#050505');
+    .style('background', graphTheme().bgFlat);
   const g = docsSvg.append('g');
   docsZoom = d3.zoom().scaleExtent([0.15, 6])
     .on('zoom', e => g.attr('transform', e.transform));
@@ -4242,7 +4309,7 @@ function renderDocsGraph() {
     .force('collide', d3.forceCollide(d => (d.r || 10) + 20));
 
   const link = g.append('g').selectAll('line').data(links).join('line')
-    .attr('stroke', '#FF990033').attr('stroke-width', 1.4);
+    .attr('stroke', graphTheme().docsLink).attr('stroke-width', 1.4);
 
   const node = g.append('g').selectAll('g').data(nodes).join('g')
     .style('cursor', d => d.hub ? 'default' : 'pointer')
@@ -4257,8 +4324,8 @@ function renderDocsGraph() {
 
   node.append('circle')
     .attr('r', d => d.r || 10)
-    .attr('fill', d => (d.hub ? '#FF9900' : '#FFCC00') + '22')
-    .attr('stroke', d => d.hub ? '#FF9900' : '#FFCC00')
+    .attr('fill', d => (d.hub ? graphTheme().docsHub : graphTheme().docsNode) + '22')
+    .attr('stroke', d => d.hub ? graphTheme().docsHub : graphTheme().docsNode)
     .attr('stroke-width', 1.5);
 
   node.append('text')
@@ -4266,7 +4333,7 @@ function renderDocsGraph() {
     .attr('text-anchor', 'middle')
     .attr('font-family', 'Share Tech Mono, monospace')
     .attr('font-size', d => d.hub ? '10px' : '8px')
-    .attr('fill', d => d.hub ? '#FF9900' : '#9a9aae')
+    .attr('fill', d => d.hub ? graphTheme().docsHub : graphTheme().docsLabel)
     .text(d => d.label.length > 18 ? d.label.slice(0, 16) + '…' : d.label);
 
   docsSimulation.on('tick', () => {
@@ -4446,15 +4513,11 @@ function renderComputerGraph(nodes, links, currentDir, container, highlightName 
   const W = container.clientWidth || 900;
   const H = container.clientHeight || 500;
 
-  const COLOR = {
-    core:    '#FF9900', folder: '#FFCC00', file:    '#9999FF',
-    memory:  '#CC88FF', skill:  '#44FF88', system:  '#4488FF',
-    audio:   '#FF88AA', archive:'#FF4444', knowledge:'#99CCFF',
-  };
+  const COLOR = graphTheme().computer;
 
   const computerSvg = state.svg = d3.select(container).append('svg')
     .attr('width', '100%').attr('height', '100%')
-    .style('background', '#050505');
+    .style('background', graphTheme().bgFlat);
 
   const defs = computerSvg.append('defs');
   defs.append('filter').attr('id', `comp-glow-${container.id}`)
@@ -4472,7 +4535,7 @@ function renderComputerGraph(nodes, links, currentDir, container, highlightName 
     .force('collide', d3.forceCollide(d => (d.r || 8) + 18));
 
   const link = g.append('g').selectAll('line').data(links).join('line')
-    .attr('stroke', '#222').attr('stroke-width', d => d.w || 1);
+    .attr('stroke', graphTheme().computerLink).attr('stroke-width', d => d.w || 1);
 
   const node = g.append('g').selectAll('g').data(nodes).join('g')
     .style('cursor', d => d.hub ? 'pointer' : 'default')
@@ -4496,7 +4559,7 @@ function renderComputerGraph(nodes, links, currentDir, container, highlightName 
     .attr('text-anchor', 'middle')
     .attr('font-family', 'Share Tech Mono, monospace')
     .attr('font-size', d => d.hub ? '9px' : '7px')
-    .attr('fill', d => d.hub ? '#FFCC00' : '#666')
+    .attr('fill', d => d.hub ? graphTheme().computerHubLabel : graphTheme().computerLabel)
     .text(d => d.label.length > 16 ? d.label.slice(0, 14) + '…' : d.label);
 
   computerSimulation.on('tick', () => {

@@ -1,10 +1,11 @@
-// Dashboard themes: Minimal (default), Terminal, Cyber, and Event Horizon, all available from the start.
+// Dashboard themes: Terminal (default for new profiles), Minimal, Cyber, and Event Horizon, all available from the start.
 // Terminal layers on Minimal's flat layout, so both body classes are set for it. Each dashboard profile
 // keeps its own choice, plus optional per-theme color and font overrides from the Settings customizer.
 // The RewardThemes name dates from when Event Horizon was a Void Patrol reward; app.js and the arcade
 // host still call it to re-apply a profile's theme.
 const EVENT_HORIZON = 'event-horizon';
 const THEMES = ['minimal', 'terminal', 'cyber', EVENT_HORIZON];
+const DEFAULT_THEME = 'terminal'; // what a profile with no saved choice gets
 const names = { minimal: 'MINIMAL', terminal: 'TERMINAL', cyber: 'CYBER', [EVENT_HORIZON]: 'EVENT HORIZON' };
 const selections = new Map();
 let profile = '';
@@ -44,8 +45,8 @@ const FONT_FIELDS = [
   { id: 'fontMono', label: 'Code and numbers font', variable: '--font-mono' },
 ];
 const FONT_VALUES = new Set(FONTS.map(([value]) => value).filter(Boolean));
-// Terminal only: how the sidebar nav buttons are drawn. '' is the theme default (color-coded).
-const NAV_STYLES = [['', 'Color-coded'], ['single', 'One color (Nav color)'], ['plain', 'Plain rows']];
+// Terminal only: how the sidebar nav buttons are drawn. '' is the theme default (every button in Nav color).
+const NAV_STYLES = [['', 'One color (Nav color)'], ['coded', 'Color-coded'], ['plain', 'Plain rows']];
 const CHOICE_FIELDS = [{ id: 'navStyle', label: 'Nav buttons', options: NAV_STYLES, themes: ['terminal'] }];
 const shownFor = (f, theme) => !f.themes || f.themes.includes(theme);
 let custom = {};           // this profile's overrides, keyed by theme then field id
@@ -291,9 +292,9 @@ function applyTheme(theme, { persist = true } = {}) {
 function setProfile(id) {
   profile = typeof id === 'string' ? id : '';
   loadCustom();
-  let saved = selections.get(profile) || read('data-theme:' + profile) || read('data-theme') || 'minimal';
+  let saved = selections.get(profile) || read('data-theme:' + profile) || read('data-theme') || DEFAULT_THEME;
   if (saved === 'cyberpunk') saved = 'cyber';
-  applyTheme(THEMES.includes(saved) ? saved : 'minimal', { persist: false });
+  applyTheme(THEMES.includes(saved) ? saved : DEFAULT_THEME, { persist: false });
 }
 
 const orbit = '<circle cx="32" cy="32" r="11"/><ellipse cx="32" cy="32" rx="28" ry="12" transform="rotate(-30 32 32)"/><circle cx="32" cy="32" r="23" stroke-dasharray="2 7"/><circle cx="53" cy="19" r="3" fill="currentColor" stroke="none"/>';
