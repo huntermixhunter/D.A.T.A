@@ -177,6 +177,14 @@ by a security-review AI agent. `reviews.json` records the exact reviewed hashes,
 method, findings and date. The runtime recomputes deterministic ZIP hashes. These
 are shipped local attestations, not cryptographic publisher signatures.
 
+The ZIP hash covers deflate output, which depends on the zlib build: stock zlib
+(the bundled Python 3.12 runtime) and zlib-ng (python.org 3.14 on Windows) produce
+different bytes for the same files. Each starter therefore carries two entries
+with identical review fields, one per build. The second names the first in
+`same_files_as`, and both archives decompress to byte-identical files. When adding
+or renewing an attestation, record the hash from both builds, or the badge silently
+falls back to "unverified" for buyers.
+
 | Starter | Source | Risk |
 |---------|--------|------|
 | Midnight | Existing dashboard color-token system | Low |
