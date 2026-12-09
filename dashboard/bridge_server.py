@@ -13658,7 +13658,15 @@ _OR_REDACT_RES = tuple(re.compile(p, f) for p, f in (
     (r"\b[1-9A-HJ-NP-Za-km-z]{80,90}\b", 0),
     (r"\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*\]", 0),
     (r"\bwhsec_[A-Za-z0-9+/=]{16,}", 0),                    # Stripe webhook secret
-    (r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}", 0),                 # Telegram bot token
+    # Telegram bot token, bare or inside an API link (".../bot<id>:<token>/"),
+    # where no word boundary sits between "bot" and the id.
+    (r"(?<![0-9])\d{6,12}:[A-Za-z0-9_\-]{30,}", 0),
+    # fal.ai key: a UUID, a colon, then 32 hex characters. The hex half has no
+    # upper case, so the long-token rule below never catches it on its own.
+    (r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{32}\b", 0),
+    (r"\bfal_sk_[A-Za-z0-9]{16,}(?::[A-Za-z0-9]{16,})?", 0),  # fal.ai key, newer fal_sk_ form
+    (r"\bcf[a-z]{2,3}_[A-Za-z0-9]{30,}", 0),                # Cloudflare API token (cfut_ ...)
+    (r"\bapify_api_[A-Za-z0-9]{20,}", 0),                   # Apify API token
     (r"\b[0-9a-f]{32}\.[A-Za-z0-9_\-]{16,}", 0),            # Ollama-style key
     (r"\b(?:EAA[A-Za-z0-9]{30,}|IG[A-Za-z0-9]{2}[A-Za-z0-9_\-]{40,})", 0),  # Meta / Instagram
 ))
@@ -13688,6 +13696,13 @@ def _or_hide_token(m) -> str:
 _OR_ASSIGN_RE = re.compile(
     r"([\"']?[\w.\-]{0,40}(?:api[_\-]?key|secret|token|passw(?:or)?d|pwd|private[_\-]?key"
     r"|access[_\-]?key|[_\-]key)[\w.\-]{0,20}[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{8,})", re.I)
+# A key written in a sentence, with no ':' or '=' ("threads app secret is
+# 5f3a...", "fal key 1b2c..."). The value must be 16+ characters with both a
+# digit and a letter, so ordinary words after "key" or "token" stay.
+_OR_SAID_RE = re.compile(
+    r"(\b(?:api[ _\-]?key|secret|token|passw(?:or)?d|pwd|private[ _\-]?key|access[ _\-]?key|key)s?"
+    r"[ \t]+(?:(?:is|was)[ \t]+)?[\"'`]?)"
+    r"(?=[A-Za-z0-9_\-.:+=]*[0-9])(?=[A-Za-z0-9_\-.:+=]*[A-Za-z])([A-Za-z0-9_\-.:+=]{16,})", re.I)
 # A password inside a link: scheme://user:PASSWORD@host
 _OR_URL_PASS_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(?=@)")
 # An app password written in spaced groups (Gmail: four groups of four).
@@ -13746,6 +13761,7 @@ def _or_redact(text, local: bool = True) -> str:
             text = rx.sub("[REDACTED]", text)
         text = _OR_LONG_TOKEN_RE.sub(_or_hide_token, text)
         text = _or_redact_seed(text)
+    text = _OR_SAID_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
     return _OR_ASSIGN_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
 
 

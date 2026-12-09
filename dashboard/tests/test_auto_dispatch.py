@@ -1478,7 +1478,18 @@ class OpenRouterRunnerTest(_OpenRouterBase):
             "instagram": "IGQWR" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z" * 4,
             "hex key": "ab" * 32,
             "generic": "ya29" + "Qm9vb2xBcnRpY2xlX3Rva2VuXzE2" + "Rk9P",
+            "telegram link": "https://api.telegram.org/bot8838123456:AAH" + "x9Y8z7W6v5U4t3S2r1Q0p9O8n7M6/getUpdates",
+            "fal": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d:" + "0123456789abcdef" * 2,
+            "fal sk": "fal_sk_" + "0123456789abcdef" * 2 + ":" + "fedcba9876543210" * 2,
+            "cloudflare": "cfut_" + "Ab3dEf5hIj7lMn9pQr1t" + "Uv3xYz5bCd7fGh9jKl1n",
+            "apify": "apify_api_" + "Ab3dEf5hIj7lMn9pQr1tUv3xYz5bCd",
         }
+        # A key written in a sentence, with no ':' or '='.
+        for said in ("threads app secret is " + "5f3a9c0e" * 4, "fal key 1b2c3d4e" + "a1" * 12,
+                     "my token was Zx" + "9" * 20):
+            out = bs._or_redact(said)
+            self.assertIn("[REDACTED]", out, said)
+            self.assertNotIn(said[-16:], out, said)
         for label, secret in cases.items():
             out = bs._or_redact(f"xyzzy:\n{secret}\n:qwerty")   # sentinels are not BIP39 words
             self.assertIn("[REDACTED]", out, label)
@@ -1494,7 +1505,9 @@ class OpenRouterRunnerTest(_OpenRouterBase):
                 "commit 19dc82f4b6a1c0e9d8f7a6b5c4d3e2f1a0b9c8d7",
                 "about above absent absorb abstract absurd abuse access accident account accuse",
                 "deploy dpl_" + "7Hq2Lx9VbN4mR8tY1wZ3cK6pJ5sD0fG",           # Vercel id, public
-                "playlist PL" + "z8Qn3Rk7Tw1Yb5Xc9Vd2Mf6Hg4Jl0Sp8")       # YouTube id, public
+                "playlist PL" + "z8Qn3Rk7Tw1Yb5Xc9Vd2Mf6Hg4Jl0Sp8",      # YouTube id, public
+                "The token count was 12345 and the secret ingredient is love.",
+                "Version v1.0.70 shipped; API key 1978597439452681 is the app id.")
         for text in keep:
             self.assertEqual(bs._or_redact(text), text, text)
         # Public web pages keep their long ids; brand-shaped keys still go.
