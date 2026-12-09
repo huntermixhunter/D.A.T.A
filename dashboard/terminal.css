@@ -208,6 +208,11 @@ body.theme-terminal .chat-message.user .bubble {
   border-color: var(--min-border);
   border-left: 2px solid var(--data-orange);
 }
+/* Reply text stays on the green/white palette: italics were inheriting the amber
+   token, and link hover/visited were hardcoded warm yellows in the base sheet. */
+body.theme-terminal .md-content em { color: inherit; }
+body.theme-terminal .md-link:hover,
+body.theme-terminal .md-link:visited { color: var(--t-green-2); }
 body.theme-terminal .chat-message .avatar { border-radius: var(--radius-sm); }
 body.theme-terminal .chat-message.data .avatar {
   background: transparent;
