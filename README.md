@@ -365,14 +365,17 @@ in the history. The record so far:
 | | |
 |---|---|
 | Opened by the loop | 38 |
-| Reviewed and merged | 7 |
-| Awaiting review | 31 |
+| Reviewed and merged | 14 |
+| Reviewed and declined | 24 |
+| Awaiting review | 0 |
 
-The open queue is deliberate, not abandoned. The generator produces faster than
-one person reviews, which is precisely the constraint the gate exists to enforce,
-and it is paused while the backlog is worked down. Of those 31, 19 still apply to
-`main` cleanly and 12 need a rebase first, having drifted as earlier reviewed work
-merged.
+Declining is the gate working. In December 2026 the remaining 31 were reviewed
+against the current dashboard: 7 earned their place (chat code blocks, tables,
+headings and numbered lists, Standing Orders schedules in plain English, run
+history, drag-and-drop attachments, and retry on a failed reply), and 24 were
+declined as clutter or as already covered by features built since. Every
+decision is recorded on its pull request and summarized in
+[#57](https://github.com/huntermixhunter/D.A.T.A/pull/57).
 
 How the loop runs, how failed runs are handled, and the verified current state:
 **[AUTONOMOUS_BUILD_LOOP.md](AUTONOMOUS_BUILD_LOOP.md)**. To see what an
