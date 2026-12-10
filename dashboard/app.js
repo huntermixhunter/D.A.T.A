@@ -2753,18 +2753,23 @@ function _inlineMd(text) {
   return text.replace(/L(\d+)/g, (_m, i) => slots[+i]);
 }
 
+// Private-use sentinels for placeholders. Stripped from incoming text first, so
+// nothing a model writes can forge or collide with a placeholder.
+const _MD_SENTINEL_RE = /[-]/g;
+
 function renderMarkdown(raw) {
+  raw = String(raw == null ? '' : raw).replace(_MD_SENTINEL_RE, '');
+
   // Pull fenced code blocks (```lang\n…\n```) out first so their contents are
-  // never mangled by the inline/line markdown passes below. Each block is
-  // replaced by a space-padded placeholder line (" CB<n> ", a shape ordinary
-  // prose never takes) and rendered afterwards as a <pre> with a language
-  // label and a one-click copy button.
+  // never touched by the inline/line passes below. Each becomes a one-line
+  // placeholder rendered afterwards by _renderCodeBlock(). An unclosed fence
+  // (mid-stream) stays plain text until the closing ``` arrives.
   const codeBlocks = [];
   const preExtracted = raw.replace(
     /```[ \t]*([\w+.#-]*)[ \t]*\r?\n([\s\S]*?)```/g,
     (_m, lang, code) => {
-      codeBlocks.push({ lang: (lang || '').trim(), code: code.replace(/\n$/, '') });
-      return `\n CB${codeBlocks.length - 1} \n`;
+      codeBlocks.push({ lang: (lang || '').trim(), code: code.replace(/\r?\n$/, '') });
+      return `\n${codeBlocks.length - 1}\n`;
     }
   );
 
@@ -2775,30 +2780,105 @@ function renderMarkdown(raw) {
 
   const lines = escaped.split('\n');
   const out = [];
-  let inList = false;
+  // Block-level state: bullet list, numbered list and blockquote can each stay
+  // open across consecutive lines. flushBlocks() closes whichever are open.
+  let inList = false, inOList = false, inQuote = false;
+  const flushBlocks = () => {
+    if (inList)  { out.push('</ul>');         inList  = false; }
+    if (inOList) { out.push('</ol>');         inOList = false; }
+    if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+  };
 
-  for (const line of lines) {
-    const cb = line.match(/^ CB(\d+) $/);
-    if (cb) {
-      if (inList) { out.push('</ul>'); inList = false; }
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block placeholder.
+    const cb = /^(\d+)$/.exec(line);
+    if (cb && codeBlocks[+cb[1]]) {
+      flushBlocks();
       out.push(_renderCodeBlock(codeBlocks[+cb[1]]));
-      continue;
+      i++; continue;
     }
+
+    // Table: a header row with a pipe, immediately followed by a delimiter row
+    // with the same cell count. Otherwise falls through, so stray pipes in
+    // prose are left alone.
+    if (line.indexOf('|') !== -1 && i + 1 < lines.length && _isTableDivider(lines[i + 1])) {
+      const header = _splitTableRow(line);
+      const aligns = _splitTableRow(lines[i + 1]).map(_cellAlign);
+      if (header.length > 0 && header.length === aligns.length) {
+        flushBlocks();
+        const rows = [];
+        let j = i + 2;
+        while (j < lines.length && lines[j].trim() !== '' && lines[j].indexOf('|') !== -1) {
+          rows.push(_splitTableRow(lines[j]));
+          j++;
+        }
+        out.push(_renderTable(header, aligns, rows));
+        i = j; continue;
+      }
+    }
+
+    // Horizontal rule, checked before lists so "---" is not read as a bullet.
     if (/^-{3,}$/.test(line.trim())) {
-      if (inList) { out.push('</ul>'); inList = false; }
+      flushBlocks();
       out.push('<hr class="md-hr">');
-      continue;
+      i++; continue;
     }
+
+    // Heading: "# " through "###### ", clamped to three visual levels.
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushBlocks();
+      const level = Math.min(heading[1].length, 3);
+      out.push(`<div class="md-h md-h${level}">${_inlineMd(heading[2].trim())}</div>`);
+      i++; continue;
+    }
+
+    // Blockquote: "> text". The '>' was escaped to "&gt;" above.
+    const quote = /^&gt;\s?(.*)$/.exec(line);
+    if (quote) {
+      if (inList)  { out.push('</ul>'); inList  = false; }
+      if (inOList) { out.push('</ol>'); inOList = false; }
+      if (!inQuote) { out.push('<blockquote class="md-quote">'); inQuote = true; }
+      const inner = quote[1].trim();
+      out.push(inner === '' ? '<div class="md-gap"></div>'
+                            : '<p class="md-p">' + _inlineMd(inner) + '</p>');
+      i++; continue;
+    }
+
+    // Numbered list: "1. " or "2) ". The first number is kept as the start so
+    // a list interrupted by a paragraph keeps counting correctly.
+    const ordered = /^(\d{1,3})[.)]\s+(.*)$/.exec(line);
+    if (ordered) {
+      if (inList)  { out.push('</ul>');         inList  = false; }
+      if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+      if (!inOList) {
+        const start = parseInt(ordered[1], 10);
+        out.push(start > 1 ? `<ol class="md-olist" start="${start}">` : '<ol class="md-olist">');
+        inOList = true;
+      }
+      out.push('<li>' + _inlineMd(ordered[2]) + '</li>');
+      i++; continue;
+    }
+
+    // Bullet list: "- " or "* ".
     if (/^[-*] /.test(line)) {
+      if (inOList) { out.push('</ol>');         inOList = false; }
+      if (inQuote) { out.push('</blockquote>'); inQuote = false; }
       if (!inList) { out.push('<ul class="md-list">'); inList = true; }
       out.push('<li>' + _inlineMd(line.replace(/^[-*] /, '')) + '</li>');
-      continue;
+      i++; continue;
     }
-    if (inList) { out.push('</ul>'); inList = false; }
-    if (line.trim() === '') { out.push('<div class="md-gap"></div>'); continue; }
-    out.push('<p class="md-p">' + _inlineMd(line) + '</p>');
+
+    // Plain line: close any open block, then a paragraph or a gap.
+    flushBlocks();
+    if (line.trim() !== '') out.push('<p class="md-p">' + _inlineMd(line) + '</p>');
+    else out.push('<div class="md-gap"></div>');
+    i++;
   }
-  if (inList) out.push('</ul>');
+  flushBlocks();
   return out.join('');
 }
 
