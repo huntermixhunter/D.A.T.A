@@ -2753,6 +2753,59 @@ function _inlineMd(text) {
   return text.replace(/L(\d+)/g, (_m, i) => slots[+i]);
 }
 
+// ── GitHub-flavored markdown tables ────────────────────────────────────────
+// DATA frequently answers with pipe tables (comparisons, schedules, specs).
+// These helpers turn a  header / |---| divider / rows  block into a real
+// <table>, honouring per-column :--: alignment. Called from renderMarkdown.
+
+// True when a line is a table delimiter row: cells of optional-colon dashes,
+// e.g.  | --- | :--: | ---: |   (surrounding pipes optional). Must contain a
+// dash so a bare paragraph never trips it.
+function _isTableDivider(line) {
+  const t = line.trim();
+  if (t.indexOf('-') === -1) return false;
+  return /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?$/.test(t);
+}
+
+// Split one table row into trimmed cell strings. Drops the optional leading /
+// trailing pipe and treats a backslash-escaped \| as a literal pipe.
+function _splitTableRow(line) {
+  const t = line.trim().replace(/^\|/, '').replace(/\|\s*$/, '');
+  const cells = [];
+  let cur = '';
+  for (let k = 0; k < t.length; k++) {
+    if (t[k] === '\\' && t[k + 1] === '|') { cur += '|'; k++; continue; }
+    if (t[k] === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += t[k];
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+// Map a delimiter cell (":--", "--:", ":-:") to a CSS text-align value.
+function _cellAlign(cell) {
+  const c = cell.trim();
+  const l = c.startsWith(':'), r = c.endsWith(':');
+  if (l && r) return 'center';
+  if (r) return 'right';
+  if (l) return 'left';
+  return '';
+}
+
+function _renderTable(header, aligns, rows) {
+  const cols = header.length;
+  const at = (i) => aligns[i] ? ` style="text-align:${aligns[i]}"` : '';
+  let html = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+  for (let c = 0; c < cols; c++) html += `<th${at(c)}>${_inlineMd(header[c] || '')}</th>`;
+  html += '</tr></thead><tbody>';
+  for (const row of rows) {
+    html += '<tr>';
+    for (let c = 0; c < cols; c++) html += `<td${at(c)}>${_inlineMd(row[c] || '')}</td>`;
+    html += '</tr>';
+  }
+  return html + '</tbody></table></div>';
+}
+
 // Private-use sentinels for placeholders. Stripped from incoming text first, so
 // nothing a model writes can forge or collide with a placeholder.
 const _MD_SENTINEL_RE = /[-]/g;
