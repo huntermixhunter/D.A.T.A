@@ -2153,10 +2153,6 @@ async function _dispatchChatMessage(text, attachments) {
             if (!streamMsg) {
               thoughtEl.classList.add('done');
               streamMsg = _startStreamBubble(chatWin);
-              // Stash the prompt that produced this reply so the finalized
-              // bubble can offer a one-click "ask again" regenerate.
-              streamMsg.__sourcePrompt = text;
-              streamMsg.__sourceAtt = attachments;
               if (speakReply) _speakStreamBegin();
             }
             _appendStreamToken(streamMsg, payload.text);
@@ -2685,14 +2681,12 @@ function _finalizeStreamBubble(streamMsg) {
     bubble.insertBefore(copyBtn, bubble.firstChild);
     bubble.insertBefore(ttsBtn, bubble.firstChild);
   }
-  _attachRegenButton(streamMsg, streamMsg.__sourcePrompt, streamMsg.__sourceAtt);
 }
 
-// ── Ask again (regenerate a reply) ────────────────────────────────
-// Every real Data reply remembers the Captain prompt that produced it. The
-// ↻ button re-submits that exact prompt as a fresh turn, so a stalled, thin,
-// or unsatisfying answer can be retried with a single click instead of the
-// Captain re-typing it. Works from any reply in the log, current or old.
+// ── Ask again (retry a failed reply) ──────────────────────────────
+// Only failed turns get the ↻ button: a stream error, a stalled connection,
+// or the bridge being offline. It re-submits the exact prompt and attachments
+// as a fresh turn. Normal replies stay uncluttered (Speak + Copy only).
 function _attachRegenButton(msgEl, prompt, attachments) {
   if (!msgEl) return;
   const bubble = msgEl.querySelector('.bubble');
@@ -3997,7 +3991,7 @@ async function refreshStandingOrders() {
           <div class="order-name">${escapeHtml(o.name)}</div>
           <div class="order-prompt">${escapeHtml(o.prompt)}</div>
         </div>
-        <div class="order-cron" title="${escapeHtml(o.cron)}">${escapeHtml(cronHuman.ok ? cronHuman.text : o.cron)}</div>
+        <div class="order-cron" title="${escapeHtml(o.cron)}">${escapeHtml(cronHuman.ok ? cronHuman.text.replace(/\.$/, '') : o.cron)}</div>
         <div class="order-next">
           <div>${nextTxt}</div>
           <div class="order-last${o.last_run ? '' : ' never'}"

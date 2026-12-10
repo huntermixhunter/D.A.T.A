@@ -915,7 +915,7 @@ html, body {
   line-height: 1.3;
 }
 .md-h:first-child { margin-top: 0; }
-.md-h1 { font-size: 1.25em; border-bottom: 1px solid #2a2a4a; padding-bottom: 3px; }
+.md-h1 { font-size: 1.25em; border-bottom: 1px solid var(--edge-cool-2, #2a2a4a); padding-bottom: 3px; }
 .md-h2 { font-size: 1.12em; }
 .md-h3 { font-size: 1.02em; color: var(--data-yellow); }
 /* Blockquote — indented callout with an orange left rule. */
@@ -944,7 +944,7 @@ html, body {
    body. Preserves whitespace so multi-line code from DATA reads correctly. */
 .md-codeblock {
   margin: 6px 0;
-  border: 1px solid #2a2a4a;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
   border-radius: 4px;
   background: #0b0b14;
   overflow: hidden;
@@ -956,7 +956,7 @@ html, body {
   gap: 8px;
   padding: 3px 8px;
   background: #12121f;
-  border-bottom: 1px solid #2a2a4a;
+  border-bottom: 1px solid var(--edge-cool-2, #2a2a4a);
 }
 .md-codeblock-lang {
   font-family: var(--font-mono);
@@ -972,7 +972,7 @@ html, body {
   letter-spacing: 0.04em;
   color: var(--data-teal, #33ffcc);
   background: transparent;
-  border: 1px solid #2a2a4a;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
   border-radius: 3px;
   padding: 1px 7px;
   cursor: pointer;
@@ -1011,7 +1011,7 @@ html, body {
 .md-table-wrap {
   margin: 6px 0;
   overflow-x: auto;
-  border: 1px solid #2a2a4a;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
   border-radius: 3px;
   background: #0a0a12;
 }
@@ -1024,7 +1024,7 @@ html, body {
 .md-table th,
 .md-table td {
   padding: 4px 10px;
-  border: 1px solid #2a2a4a;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
   text-align: left;
   vertical-align: top;
 }
