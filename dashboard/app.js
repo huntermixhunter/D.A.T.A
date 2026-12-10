@@ -1049,6 +1049,7 @@ window.addEventListener('DOMContentLoaded', () => {
   _loadChatFontScale();
   initJumpLatest();
   initChatDraft();
+  initChatDropzone();
   // A fresh dashboard load means no project is attached to the main pane.
   // Clear any stale project cwd the bridge kept in memory from a prior
   // set_project_path / project load so the default first window opens with
@@ -1059,6 +1060,83 @@ window.addEventListener('DOMContentLoaded', () => {
     body: JSON.stringify({ path: '' }),
   }).catch(() => {});
 });
+
+// ── Drag-and-drop attachments ──────────────────────────────────────
+// Let the Captain drag files straight from the desktop onto the main channel
+// instead of hunting for the "+" button. Files route through the exact same
+// handleAttachmentFiles() pipeline (classify → size-gate → base64 → tray), so
+// server handling, provider gating, and the removable chips are all inherited.
+//
+// Scoped to the main pane. A drag-counter tracks enter/leave so the overlay
+// doesn't flicker as the pointer crosses child elements, and we only react to
+// drags that actually carry files (not text selections). A window-level guard
+// swallows misdrops elsewhere in the page so the browser never navigates away
+// to open the dropped file.
+function _dragHasFiles(e) {
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+  // types is a DOMStringList; 'Files' appears for OS file drags.
+  const types = dt.types;
+  if (!types) return false;
+  return Array.from(types).includes('Files');
+}
+
+function initChatDropzone() {
+  const pane = document.getElementById('pane-main');
+  const overlay = document.getElementById('chat-dropzone');
+  if (!pane || !overlay) return;
+
+  let depth = 0;
+  const show = () => {
+    overlay.hidden = false;
+    overlay.setAttribute('aria-hidden', 'false');
+    overlay.classList.add('active');
+  };
+  const hide = () => {
+    depth = 0;
+    overlay.classList.remove('active');
+    overlay.hidden = true;
+    overlay.setAttribute('aria-hidden', 'true');
+  };
+
+  pane.addEventListener('dragenter', (e) => {
+    if (!_dragHasFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    show();
+  });
+  pane.addEventListener('dragover', (e) => {
+    if (!_dragHasFiles(e)) return;
+    // Must preventDefault on dragover or the browser rejects the drop.
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+  pane.addEventListener('dragleave', (e) => {
+    if (!_dragHasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) hide();
+  });
+  pane.addEventListener('drop', (e) => {
+    if (!_dragHasFiles(e)) return;
+    e.preventDefault();
+    hide();
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) {
+      handleAttachmentFiles(files, 'main');
+      const input = document.getElementById('chat-input');
+      if (input) input.focus();
+    }
+  });
+
+  // Guard the rest of the page: without this, dropping a file anywhere outside
+  // the pane makes the browser open it and blow away the dashboard.
+  window.addEventListener('dragover', (e) => {
+    if (_dragHasFiles(e)) e.preventDefault();
+  });
+  window.addEventListener('drop', (e) => {
+    if (_dragHasFiles(e) && !pane.contains(e.target)) e.preventDefault();
+  });
+}
 
 // ── Resizable prompt box ───────────────────────────────────────────
 // The handle above the main chat textarea lets the Captain drag the prompt
@@ -2142,7 +2220,7 @@ async function _dispatchChatMessage(text, attachments) {
     if (serverError && !streamMsg) {
       clearInterval(_streamTimerInterval); _streamTimerInterval = null;
       thoughtEl.remove();   // don't strand the thought card when no reply followed
-      appendMessage('data', `⚠ ${serverError}`);
+      _attachRegenButton(appendMessage('data', `⚠ ${serverError}`), text, attachments);
       setStatus('STREAM ERROR');
       addLog(`Stream error: ${serverError}`);
     }
@@ -2171,11 +2249,11 @@ async function _dispatchChatMessage(text, attachments) {
       // No bytes for IDLE_LIMIT_MS — tunnel/worker stalled. The reply is saved
       // to conversation_history.json before `done` is sent, so Data retains the
       // context even though this window can't repaint it (no history rehydrate).
-      appendMessage('data', `⏱ The connection went silent for ${IDLE_LIMIT_MS / 1000}s and was aborted, Captain. The reply likely completed server-side — I've kept it in memory, so just continue the conversation (the exact text is in conversation_history.json if you need it).`);
+      _attachRegenButton(appendMessage('data', `⏱ The connection went silent for ${IDLE_LIMIT_MS / 1000}s and was aborted, Captain. The reply likely completed server-side — I've kept it in memory, so just continue the conversation (the exact text is in conversation_history.json if you need it).`), text, attachments);
       setStatus('STREAM STALLED');
       addLog('Stream went silent — aborted by idle watchdog');
     } else {
-      appendMessage('data', offlineResponse(text));
+      _attachRegenButton(appendMessage('data', offlineResponse(text)), text, attachments);
       setStatus('BRIDGE OFFLINE — LOCAL MODE');
       addLog('Bridge server not connected');
     }
@@ -2605,6 +2683,51 @@ function _finalizeStreamBubble(streamMsg) {
   }
 }
 
+// ── Ask again (retry a failed reply) ──────────────────────────────
+// Only failed turns get the ↻ button: a stream error, a stalled connection,
+// or the bridge being offline. It re-submits the exact prompt and attachments
+// as a fresh turn. Normal replies stay uncluttered (Speak + Copy only).
+function _attachRegenButton(msgEl, prompt, attachments) {
+  if (!msgEl) return;
+  const bubble = msgEl.querySelector('.bubble');
+  if (!bubble || bubble.querySelector('.regen-btn')) return;
+  const text = (prompt == null) ? '' : String(prompt);
+  const att = Array.isArray(attachments) ? attachments.slice() : [];
+  if (!text.trim() && att.length === 0) return;   // nothing to resend
+  const btn = document.createElement('button');
+  btn.className = 'regen-btn';
+  btn.title = 'Ask again — resend this prompt for a fresh reply';
+  btn.textContent = '↻';
+  btn.addEventListener('click', () => _askAgain(text, att));
+  bubble.insertBefore(btn, bubble.firstChild);
+}
+
+// Re-submit a prompt exactly as if the Captain had transmitted it again. If
+// Data is mid-reply the retry is queued (same path as a manual follow-up), so
+// it never collides with an in-flight stream.
+function _askAgain(prompt, attachments) {
+  const att = Array.isArray(attachments) ? attachments.slice() : [];
+  const text = (prompt == null) ? '' : String(prompt);
+  if (!text.trim() && att.length === 0) return;
+  _mainChatUsed = true;
+  _lastActiveWsId = null;
+  let bubbleText = text;
+  if (att.length) {
+    const list = att.map(a => `📎 ${a.name}`).join('\n');
+    bubbleText = text ? `${text}\n\n${list}` : list;
+  }
+  const bubble = appendMessage('user', bubbleText);
+  addLog(`Captain (retry): ${(text || `[${att.length} attachment(s)]`).substring(0, 30)}...`);
+  if (isThinking) {
+    _messageQueue.push({ text, bubble, attachments: att });
+    _updateQueueBadge();
+    addLog(`Queued retry (#${_messageQueue.length}) — will send when Data finishes`);
+    return;
+  }
+  _inFlightUserBubble = bubble;
+  _dispatchChatMessage(text, att);
+}
+
 function offlineResponse(text) {
   const responses = [
     "I am processing your inquiry, Captain. However, my connection to the primary computer core appears to be experiencing intermittent disruptions. I recommend ensuring the bridge server is online on port 7777.",
@@ -2753,33 +2876,261 @@ function _inlineMd(text) {
   return text.replace(/L(\d+)/g, (_m, i) => slots[+i]);
 }
 
+// ── GitHub-flavored markdown tables ────────────────────────────────────────
+// DATA frequently answers with pipe tables (comparisons, schedules, specs).
+// These helpers turn a  header / |---| divider / rows  block into a real
+// <table>, honouring per-column :--: alignment. Called from renderMarkdown.
+
+// True when a line is a table delimiter row: cells of optional-colon dashes,
+// e.g.  | --- | :--: | ---: |   (surrounding pipes optional). Must contain a
+// dash so a bare paragraph never trips it.
+function _isTableDivider(line) {
+  const t = line.trim();
+  if (t.indexOf('-') === -1) return false;
+  return /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?$/.test(t);
+}
+
+// Split one table row into trimmed cell strings. Drops the optional leading /
+// trailing pipe and treats a backslash-escaped \| as a literal pipe.
+function _splitTableRow(line) {
+  const t = line.trim().replace(/^\|/, '').replace(/\|\s*$/, '');
+  const cells = [];
+  let cur = '';
+  for (let k = 0; k < t.length; k++) {
+    if (t[k] === '\\' && t[k + 1] === '|') { cur += '|'; k++; continue; }
+    if (t[k] === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += t[k];
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+// Map a delimiter cell (":--", "--:", ":-:") to a CSS text-align value.
+function _cellAlign(cell) {
+  const c = cell.trim();
+  const l = c.startsWith(':'), r = c.endsWith(':');
+  if (l && r) return 'center';
+  if (r) return 'right';
+  if (l) return 'left';
+  return '';
+}
+
+function _renderTable(header, aligns, rows) {
+  const cols = header.length;
+  const at = (i) => aligns[i] ? ` style="text-align:${aligns[i]}"` : '';
+  let html = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+  for (let c = 0; c < cols; c++) html += `<th${at(c)}>${_inlineMd(header[c] || '')}</th>`;
+  html += '</tr></thead><tbody>';
+  for (const row of rows) {
+    html += '<tr>';
+    for (let c = 0; c < cols; c++) html += `<td${at(c)}>${_inlineMd(row[c] || '')}</td>`;
+    html += '</tr>';
+  }
+  return html + '</tbody></table></div>';
+}
+
+// Private-use sentinels for placeholders. Stripped from incoming text first, so
+// nothing a model writes can forge or collide with a placeholder.
+const _MD_SENTINEL_RE = /[-]/g;
+
 function renderMarkdown(raw) {
-  const escaped = raw
+  raw = String(raw == null ? '' : raw).replace(_MD_SENTINEL_RE, '');
+
+  // Pull fenced code blocks (```lang\n…\n```) out first so their contents are
+  // never touched by the inline/line passes below. Each becomes a one-line
+  // placeholder rendered afterwards by _renderCodeBlock(). An unclosed fence
+  // (mid-stream) stays plain text until the closing ``` arrives.
+  const codeBlocks = [];
+  const preExtracted = raw.replace(
+    /```[ \t]*([\w+.#-]*)[ \t]*\r?\n([\s\S]*?)```/g,
+    (_m, lang, code) => {
+      codeBlocks.push({ lang: (lang || '').trim(), code: code.replace(/\r?\n$/, '') });
+      return `\n${codeBlocks.length - 1}\n`;
+    }
+  );
+
+  const escaped = preExtracted
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
   const lines = escaped.split('\n');
   const out = [];
-  let inList = false;
+  // Block-level state: bullet list, numbered list and blockquote can each stay
+  // open across consecutive lines. flushBlocks() closes whichever are open.
+  let inList = false, inOList = false, inQuote = false;
+  const flushBlocks = () => {
+    if (inList)  { out.push('</ul>');         inList  = false; }
+    if (inOList) { out.push('</ol>');         inOList = false; }
+    if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+  };
 
-  for (const line of lines) {
-    if (/^-{3,}$/.test(line.trim())) {
-      if (inList) { out.push('</ul>'); inList = false; }
-      out.push('<hr class="md-hr">');
-      continue;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block placeholder.
+    const cb = /^(\d+)$/.exec(line);
+    if (cb && codeBlocks[+cb[1]]) {
+      flushBlocks();
+      out.push(_renderCodeBlock(codeBlocks[+cb[1]]));
+      i++; continue;
     }
+
+    // Table: a header row with a pipe, immediately followed by a delimiter row
+    // with the same cell count. Otherwise falls through, so stray pipes in
+    // prose are left alone.
+    if (line.indexOf('|') !== -1 && i + 1 < lines.length && _isTableDivider(lines[i + 1])) {
+      const header = _splitTableRow(line);
+      const aligns = _splitTableRow(lines[i + 1]).map(_cellAlign);
+      if (header.length > 0 && header.length === aligns.length) {
+        flushBlocks();
+        const rows = [];
+        let j = i + 2;
+        while (j < lines.length && lines[j].trim() !== '' && lines[j].indexOf('|') !== -1) {
+          rows.push(_splitTableRow(lines[j]));
+          j++;
+        }
+        out.push(_renderTable(header, aligns, rows));
+        i = j; continue;
+      }
+    }
+
+    // Horizontal rule, checked before lists so "---" is not read as a bullet.
+    if (/^-{3,}$/.test(line.trim())) {
+      flushBlocks();
+      out.push('<hr class="md-hr">');
+      i++; continue;
+    }
+
+    // Heading: "# " through "###### ", clamped to three visual levels.
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushBlocks();
+      const level = Math.min(heading[1].length, 3);
+      out.push(`<div class="md-h md-h${level}">${_inlineMd(heading[2].trim())}</div>`);
+      i++; continue;
+    }
+
+    // Blockquote: "> text". The '>' was escaped to "&gt;" above.
+    const quote = /^&gt;\s?(.*)$/.exec(line);
+    if (quote) {
+      if (inList)  { out.push('</ul>'); inList  = false; }
+      if (inOList) { out.push('</ol>'); inOList = false; }
+      if (!inQuote) { out.push('<blockquote class="md-quote">'); inQuote = true; }
+      const inner = quote[1].trim();
+      out.push(inner === '' ? '<div class="md-gap"></div>'
+                            : '<p class="md-p">' + _inlineMd(inner) + '</p>');
+      i++; continue;
+    }
+
+    // Numbered list: "1. " or "2) ". The first number is kept as the start so
+    // a list interrupted by a paragraph keeps counting correctly.
+    const ordered = /^(\d{1,3})[.)]\s+(.*)$/.exec(line);
+    if (ordered) {
+      if (inList)  { out.push('</ul>');         inList  = false; }
+      if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+      if (!inOList) {
+        const start = parseInt(ordered[1], 10);
+        out.push(start > 1 ? `<ol class="md-olist" start="${start}">` : '<ol class="md-olist">');
+        inOList = true;
+      }
+      out.push('<li>' + _inlineMd(ordered[2]) + '</li>');
+      i++; continue;
+    }
+
+    // Bullet list: "- " or "* ".
     if (/^[-*] /.test(line)) {
+      if (inOList) { out.push('</ol>');         inOList = false; }
+      if (inQuote) { out.push('</blockquote>'); inQuote = false; }
       if (!inList) { out.push('<ul class="md-list">'); inList = true; }
       out.push('<li>' + _inlineMd(line.replace(/^[-*] /, '')) + '</li>');
-      continue;
+      i++; continue;
     }
-    if (inList) { out.push('</ul>'); inList = false; }
-    if (line.trim() === '') { out.push('<div class="md-gap"></div>'); continue; }
-    out.push('<p class="md-p">' + _inlineMd(line) + '</p>');
+
+    // Plain line: close any open block, then a paragraph or a gap.
+    flushBlocks();
+    if (line.trim() !== '') out.push('<p class="md-p">' + _inlineMd(line) + '</p>');
+    else out.push('<div class="md-gap"></div>');
+    i++;
   }
-  if (inList) out.push('</ul>');
+  flushBlocks();
   return out.join('');
+}
+
+// Build the HTML for one fenced code block: a header carrying the language
+// label (falling back to "code") plus a copy button, and a <pre><code> body
+// with the raw source HTML-escaped. The un-escaped source is stashed on a data
+// attribute so copyCodeBlock() copies exactly what DATA emitted.
+function _renderCodeBlock(block) {
+  const src  = (block && block.code) || '';
+  const lang = (block && block.lang) || '';
+  const bodyHtml = src
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const langLabel = (lang || 'code')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  // Stash the exact source for copy — base64 keeps quotes/newlines/markup out
+  // of the attribute entirely, so no escaping edge case can corrupt it.
+  let payload = '';
+  try { payload = btoa(unescape(encodeURIComponent(src))); }
+  catch (_e) { payload = ''; }
+  return (
+    '<div class="md-codeblock">' +
+      '<div class="md-codeblock-head">' +
+        '<span class="md-codeblock-lang">' + langLabel + '</span>' +
+        '<button class="md-codeblock-copy" type="button" ' +
+                'onclick="copyCodeBlock(this)" title="Copy code" ' +
+                'data-code="' + payload + '">⧉ Copy</button>' +
+      '</div>' +
+      '<pre class="md-codeblock-body"><code>' + bodyHtml + '</code></pre>' +
+    '</div>'
+  );
+}
+
+// Copy a fenced code block's exact source to the clipboard and flash the
+// button. Reads the base64 payload stashed by _renderCodeBlock() and falls
+// back to the visible <code> text if that is somehow missing.
+function copyCodeBlock(btn) {
+  let text = '';
+  const payload = btn.getAttribute('data-code');
+  if (payload) {
+    try { text = decodeURIComponent(escape(atob(payload))); }
+    catch (_e) { text = ''; }
+  }
+  if (!text) {
+    const wrap = btn.closest('.md-codeblock');
+    const codeEl = wrap && wrap.querySelector('pre code');
+    text = codeEl ? codeEl.textContent : '';
+  }
+  const ok = () => {
+    btn.textContent = '✓ Copied';
+    btn.classList.add('copied');
+    setTimeout(() => { btn.textContent = '⧉ Copy'; btn.classList.remove('copied'); }, 1500);
+  };
+  const fail = () => {
+    btn.textContent = '! Failed';
+    setTimeout(() => { btn.textContent = '⧉ Copy'; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(ok).catch(fail);
+  } else {
+    // Legacy fallback for non-secure contexts without the async clipboard API.
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      ok();
+    } catch (_e) { fail(); }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3630,16 +3981,26 @@ async function refreshStandingOrders() {
       row.className = 'order-row' + (o.enabled ? '' : ' disabled');
       row.dataset.orderId = o.id;
       const nextTxt = o.next_run ? `NEXT ${new Date(o.next_run * 1000).toLocaleString()}` : '';
+      const cronHuman = describeCron(o.cron);
+      const hasResult = !!(o.last_result && String(o.last_result).trim());
+      const lastTxt = o.last_run
+        ? `LAST ${_orderRelTime(o.last_run)}`
+        : 'NEVER RUN';
       row.innerHTML = `
         <div class="order-info">
           <div class="order-name">${escapeHtml(o.name)}</div>
           <div class="order-prompt">${escapeHtml(o.prompt)}</div>
         </div>
-        <div class="order-cron">${escapeHtml(o.cron)}</div>
-        <div class="order-next">${nextTxt}</div>
+        <div class="order-cron" title="${escapeHtml(o.cron)}">${escapeHtml(cronHuman.ok ? cronHuman.text.replace(/\.$/, '') : o.cron)}</div>
+        <div class="order-next">
+          <div>${nextTxt}</div>
+          <div class="order-last${o.last_run ? '' : ' never'}"
+               ${o.last_run ? `title="${escapeHtml(new Date(o.last_run * 1000).toLocaleString())}"` : ''}>${lastTxt}</div>
+        </div>
         <div class="order-actions">
           <button class="order-btn" data-action="toggle">${o.enabled ? 'PAUSE' : 'ENABLE'}</button>
           <button class="order-btn" data-action="run">RUN NOW</button>
+          ${hasResult ? '<button class="order-btn" data-action="output">OUTPUT</button>' : ''}
           <button class="order-btn" data-action="edit">EDIT</button>
           <button class="order-btn danger" data-action="delete">DELETE</button>
         </div>
@@ -3648,6 +4009,8 @@ async function refreshStandingOrders() {
       row.querySelector('[data-action="run"]').onclick    = () => _runStandingOrderNow(o.id);
       row.querySelector('[data-action="edit"]').onclick   = () => openNewStandingOrderDialog(o);
       row.querySelector('[data-action="delete"]').onclick = () => _deleteStandingOrder(o.id, o.name);
+      const outBtn = row.querySelector('[data-action="output"]');
+      if (outBtn) outBtn.onclick = () => _showStandingOrderOutput(o);
       list.appendChild(row);
     }
   } catch (e) {
@@ -3659,6 +4022,151 @@ function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, c => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ));
+}
+
+// ── Human-readable cron preview ─────────────────────────────
+// Translates a standard 5-field cron expression (min hr dom mon dow)
+// into plain English so users don't have to decode raw cron syntax.
+const _CRON_DOW  = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const _CRON_MON  = ['January', 'February', 'March', 'April', 'May', 'June',
+                    'July', 'August', 'September', 'October', 'November', 'December'];
+const _CRON_MACROS = {
+  '@yearly':   '0 0 1 1 *',  '@annually': '0 0 1 1 *',
+  '@monthly':  '0 0 1 * *',  '@weekly':   '0 0 * * 0',
+  '@daily':    '0 0 * * *',  '@midnight': '0 0 * * *',
+  '@hourly':   '0 * * * *',
+};
+
+function _cronPad(n) { return String(n).padStart(2, '0'); }
+function _cronOrdinal(n) {
+  const s = ['th', 'st', 'nd', 'rd'], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+function _cronList(items) {
+  if (items.length <= 1) return items.join('');
+  return items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1];
+}
+
+// Expand one cron field into its matching values, or null if malformed.
+function _cronField(raw, min, max, names) {
+  let f = String(raw).trim();
+  if (!f) return null;
+  // Allow three-letter names (JAN, MON, …) in month / weekday fields.
+  if (names) {
+    f = f.replace(/[a-z]{3,}/gi, (m) => {
+      const i = names.findIndex((n) => n.toLowerCase().startsWith(m.toLowerCase()));
+      return i === -1 ? m : String(i);
+    });
+  }
+  const values = new Set();
+  let stepEvery = null;
+  const starStep = f.match(/^\*\/(\d+)$/);
+  if (starStep) stepEvery = parseInt(starStep[1], 10);
+  for (const part of f.split(',')) {
+    if (!part) return null;
+    let step = 1, range = part;
+    const slash = part.split('/');
+    if (slash.length === 2) {
+      step = parseInt(slash[1], 10);
+      range = slash[0];
+      if (!(step >= 1)) return null;
+    } else if (slash.length > 2) return null;
+    let lo, hi;
+    if (range === '*') { lo = min; hi = max; }
+    else if (range.includes('-')) {
+      const [a, b] = range.split('-');
+      lo = parseInt(a, 10); hi = parseInt(b, 10);
+    } else {
+      lo = parseInt(range, 10);
+      hi = slash.length === 2 ? max : lo;   // "5/10" = 5 to max, step 10
+    }
+    if (!Number.isInteger(lo) || !Number.isInteger(hi)) return null;
+    if (lo < min || hi > max || lo > hi) return null;
+    for (let v = lo; v <= hi; v += step) values.add(v);
+  }
+  if (!values.size) return null;
+  return { values: [...values].sort((a, b) => a - b), isAll: values.size === (max - min + 1), stepEvery };
+}
+
+function describeCron(expr) {
+  let s = String(expr || '').trim().toLowerCase();
+  if (!s) return { ok: false, text: 'Enter a schedule — e.g. 0 8 * * * (daily at 08:00)' };
+  if (_CRON_MACROS[s]) s = _CRON_MACROS[s];
+  const parts = s.split(/\s+/);
+  if (parts.length !== 5) {
+    return { ok: false, text: 'Need 5 fields: minute hour day-of-month month day-of-week' };
+  }
+  const [minF, hourF, domF, monF, dowF] = parts;
+  const mn  = _cronField(minF, 0, 59);
+  const hr  = _cronField(hourF, 0, 23);
+  const dom = _cronField(domF, 1, 31);
+  const mon = _cronField(monF, 1, 12, ['', ..._CRON_MON]);
+  let   dow = _cronField(dowF, 0, 7, _CRON_DOW.concat('Sunday'));
+  if (!mn || !hr || !dom || !mon || !dow) {
+    return { ok: false, text: 'Invalid schedule — check the field values and ranges' };
+  }
+  // Normalise weekday 7 → 0 (both mean Sunday).
+  const dowVals = [...new Set(dow.values.map((d) => d % 7))].sort((a, b) => a - b);
+  const dowAll  = dowVals.length === 7;
+
+  // Day-of-week phrase (e.g. "on weekdays", "every Monday").
+  const dowPhrase = () => {
+    const set = dowVals.join(',');
+    if (set === '1,2,3,4,5') return 'on weekdays';
+    if (set === '0,6') return 'on weekends';
+    return 'on ' + _cronList(dowVals.map((d) => _CRON_DOW[d]));
+  };
+  const domPhrase = () => 'on the ' + _cronList(dom.values.map(_cronOrdinal)) + ' of the month';
+  const monPhrase = () => ' in ' + _cronList(mon.values.map((m) => _CRON_MON[m - 1]));
+
+  const dayBits = [];
+  if (!dowAll) dayBits.push(dowPhrase());
+  if (!dom.isAll) dayBits.push(domPhrase());
+  const daySuffix = (dayBits.length ? ' ' + dayBits.join(' and ') : '') + (mon.isAll ? '' : monPhrase());
+
+  let base;
+  if (hr.isAll) {
+    // Sub-hourly / hourly schedules.
+    if (mn.isAll) base = 'Every minute';
+    else if (mn.stepEvery) base = `Every ${mn.stepEvery} minutes`;
+    else if (mn.values.length === 1) {
+      base = mn.values[0] === 0 ? 'Every hour, on the hour'
+                                : `At ${_cronPad(mn.values[0])} minutes past every hour`;
+    } else base = `At minutes ${_cronList(mn.values.map(_cronPad))} past every hour`;
+    return { ok: true, text: base + daySuffix + '.' };
+  }
+
+  // Specific hour(s).
+  if (mn.values.length === 1 && !mn.stepEvery) {
+    const m = mn.values[0];
+    const times = hr.values.map((h) => `${_cronPad(h)}:${_cronPad(m)}`);
+    const lead = dayBits.length ? '' : 'Every day ';
+    base = `${lead}at ${_cronList(times)}`;
+    // When a day constraint exists, phrase it as the subject: "On weekdays at 08:30".
+    if (dayBits.length) {
+      base = _cronList(dayBits) + ' at ' + _cronList(times);
+      base = base.charAt(0).toUpperCase() + base.slice(1);
+    } else {
+      base = base.charAt(0).toUpperCase() + base.slice(1);
+    }
+    return { ok: true, text: base + (mon.isAll ? '' : monPhrase()) + '.' };
+  }
+
+  // Fallback: minute + hour both multi-valued.
+  const mDesc = mn.isAll ? 'every minute' : (mn.stepEvery ? `every ${mn.stepEvery} min` : `minutes ${_cronList(mn.values.map(_cronPad))}`);
+  const hDesc = `hours ${_cronList(hr.values.map(_cronPad))}`;
+  base = `At ${mDesc} of ${hDesc}`;
+  return { ok: true, text: base + daySuffix + (mon.isAll ? '' : monPhrase()) + '.' };
+}
+
+function _updateCronPreview() {
+  const el = document.getElementById('orders-cron-preview');
+  const input = document.getElementById('orders-field-cron');
+  if (!el || !input) return;
+  const res = describeCron(input.value);
+  el.textContent = res.text;
+  el.classList.toggle('invalid', !res.ok);
+  el.classList.toggle('valid', res.ok);
 }
 
 function openNewStandingOrderDialog(existing) {
@@ -3677,6 +4185,24 @@ function openNewStandingOrderDialog(existing) {
     .map(p => `<option value="${p.id}"${(existing?.provider || _lastKnownActiveProvider) === p.id ? ' selected' : ''}${p.available ? '' : ' disabled'}>${p.available ? p.label : p.label + ' — n/a'}</option>`)
     .join('');
   document.getElementById('orders-dialog').classList.remove('hidden');
+
+  // Wire the live cron preview + quick presets (once).
+  const cronInput = document.getElementById('orders-field-cron');
+  if (cronInput && !cronInput._cronPreviewWired) {
+    cronInput._cronPreviewWired = true;
+    cronInput.addEventListener('input', _updateCronPreview);
+    const presets = document.getElementById('orders-cron-presets');
+    if (presets) {
+      presets.addEventListener('click', (e) => {
+        const btn = e.target.closest('.orders-cron-preset');
+        if (!btn) return;
+        cronInput.value = btn.dataset.cron;
+        _updateCronPreview();
+        cronInput.focus();
+      });
+    }
+  }
+  _updateCronPreview();
 }
 
 function closeStandingOrderDialog() {
@@ -3728,6 +4254,55 @@ async function _runStandingOrderNow(id) {
   addLog('Running standing order now...');
   await fetch(`${API_BASE}/standing_orders/${encodeURIComponent(id)}/run`, { method: 'POST' });
   refreshStandingOrders();
+}
+
+// Compact relative time for a standing order's last run (e.g. "3m ago", "2h ago").
+function _orderRelTime(epochSec) {
+  if (!epochSec) return '';
+  const diff = Date.now() / 1000 - epochSec;
+  if (diff < 0) return 'just now';
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
+  return new Date(epochSec * 1000).toLocaleDateString();
+}
+
+// Show the most recent output captured from a standing order's last run.
+function _showStandingOrderOutput(order) {
+  document.getElementById('order-output-dialog')?.remove();
+  const when = order.last_run
+    ? new Date(order.last_run * 1000).toLocaleString()
+    : 'unknown time';
+  const result = String(order.last_result || '').trim() || '(no output captured)';
+  const overlay = document.createElement('div');
+  overlay.id = 'order-output-dialog';
+  overlay.className = 'orders-dialog';
+  overlay.innerHTML = `
+    <div class="orders-dialog-card order-output-card">
+      <div class="orders-dialog-title">LAST OUTPUT — ${escapeHtml(order.name)}</div>
+      <div class="order-output-meta">RAN ${escapeHtml(when)}</div>
+      <pre class="order-output-body"></pre>
+      <div class="orders-dialog-actions">
+        <button class="data-btn-sm blue" data-action="copy">COPY</button>
+        <button class="data-btn-sm orange" data-action="close">CLOSE</button>
+      </div>
+    </div>
+  `;
+  overlay.querySelector('.order-output-body').textContent = result;
+  const close = () => overlay.remove();
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector('[data-action="close"]').onclick = close;
+  overlay.querySelector('[data-action="copy"]').onclick = async (e) => {
+    try {
+      await navigator.clipboard.writeText(result);
+      e.target.textContent = 'COPIED';
+      setTimeout(() => { if (e.target) e.target.textContent = 'COPY'; }, 1200);
+    } catch (_) { /* clipboard unavailable */ }
+  };
+  const onKey = (e) => { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', onKey); } };
+  document.addEventListener('keydown', onKey);
+  (document.querySelector('#panel-orders') || document.body).appendChild(overlay);
 }
 
 async function _deleteStandingOrder(id, name) {

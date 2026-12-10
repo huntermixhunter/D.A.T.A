@@ -776,6 +776,59 @@ html, body {
 .chat-window::-webkit-scrollbar-track { background: var(--surf-sunken); }
 .chat-window::-webkit-scrollbar-thumb { background: var(--data-orange2); border-radius: 2px; }
 
+/* ── Drag-and-drop attach overlay ───────────────────────────────────
+   Covers the whole main pane while files are dragged in from the OS. Its
+   children get pointer-events:none so drag/drop events keep bubbling to the
+   pane listener (which owns the drop). Shown by app.js via .active. */
+.chat-dropzone {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(0, 0, 0, 0.74);
+  backdrop-filter: blur(1.5px);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  pointer-events: none;
+}
+.chat-dropzone.active { opacity: 1; }
+.chat-dropzone-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 32px 44px;
+  border: 2px dashed var(--data-orange);
+  border-radius: 12px;
+  background: rgba(255, 153, 0, 0.06);
+  box-shadow: 0 0 24px rgba(255, 153, 0, 0.18);
+  text-align: center;
+}
+.chat-dropzone-icon {
+  font-size: 40px;
+  line-height: 1;
+  color: var(--data-orange);
+}
+.chat-dropzone-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--data-orange);
+}
+.chat-dropzone-sub {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--data-blue);
+  opacity: 0.85;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-dropzone { transition: none; }
+}
+
 .chat-message {
   display: flex;
   gap: 12px;
@@ -841,6 +894,41 @@ html, body {
   font-size: 10px;
   top: 3px;
 }
+/* Ordered (numbered) list — real <ol> with orange monospace markers. */
+.md-olist {
+  margin: 4px 0;
+  padding-left: 22px;
+  list-style: decimal;
+}
+.md-olist li { padding: 2px 0 2px 2px; }
+.md-olist li::marker {
+  color: var(--data-orange);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+/* Headings — DATA-orange section labels inside chat replies. */
+.md-h {
+  color: var(--data-orange2);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  margin: 10px 0 4px 0;
+  line-height: 1.3;
+}
+.md-h:first-child { margin-top: 0; }
+.md-h1 { font-size: 1.25em; border-bottom: 1px solid var(--edge-cool-2, #2a2a4a); padding-bottom: 3px; }
+.md-h2 { font-size: 1.12em; }
+.md-h3 { font-size: 1.02em; color: var(--data-yellow); }
+/* Blockquote — indented callout with an orange left rule. */
+.md-quote {
+  margin: 6px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--data-orange);
+  background: rgba(255, 153, 0, 0.05);
+  border-radius: 0 3px 3px 0;
+  color: #c9c9e0;
+}
+.md-quote .md-p { margin: 2px 0; }
+.md-quote .md-gap { height: 4px; }
 .md-code {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -850,6 +938,106 @@ html, body {
   padding: 1px 5px;
   color: var(--data-teal);
 }
+
+/* Fenced code block (```lang … ```) — a bordered panel with a header row
+   carrying the language label and a copy button, and a scrollable monospace
+   body. Preserves whitespace so multi-line code from DATA reads correctly. */
+.md-codeblock {
+  margin: 6px 0;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
+  border-radius: 4px;
+  background: #0b0b14;
+  overflow: hidden;
+}
+.md-codeblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  background: #12121f;
+  border-bottom: 1px solid var(--edge-cool-2, #2a2a4a);
+}
+.md-codeblock-lang {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--data-orange2, #FC6600);
+  opacity: 0.85;
+}
+.md-codeblock-copy {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--data-teal, #33ffcc);
+  background: transparent;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+  transition: background 120ms, border-color 120ms, color 120ms;
+}
+.md-codeblock-copy:hover {
+  background: #161628;
+  border-color: var(--data-teal, #33ffcc);
+}
+.md-codeblock-copy.copied {
+  color: var(--data-green, #44ff99);
+  border-color: var(--data-green, #44ff99);
+}
+.md-codeblock-body {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #d6d6f0;
+  white-space: pre;
+  tab-size: 4;
+}
+.md-codeblock-body code {
+  font-family: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  white-space: inherit;
+}
+/* Markdown table — GitHub-style pipe tables DATA emits for comparisons,
+   schedules and specs. Wrapper scrolls horizontally on narrow panes so a
+   wide table never blows out the chat bubble. */
+.md-table-wrap {
+  margin: 6px 0;
+  overflow-x: auto;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
+  border-radius: 3px;
+  background: #0a0a12;
+}
+.md-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.md-table th,
+.md-table td {
+  padding: 4px 10px;
+  border: 1px solid var(--edge-cool-2, #2a2a4a);
+  text-align: left;
+  vertical-align: top;
+}
+.md-table thead th {
+  background: #15152a;
+  color: var(--data-orange, #FF9900);
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+}
+.md-table tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.02); }
+.md-table tbody tr:hover { background: rgba(255, 153, 0, 0.06); }
+.md-table .md-code { font-size: 11px; }
 
 /* Markdown URL — DATA-orange underlined link, opens in a new tab. */
 .md-link {
@@ -950,6 +1138,35 @@ html, body {
 .copy-btn.copied {
   opacity: 1;
   background: var(--data-blue);
+  color: #000;
+}
+
+/* ── Ask-again / regenerate button ──────────────────────────────
+   Only Data replies carry it (they own the source prompt). Sits to the
+   left of the copy button on Data's action row (tts @10, copy @38). */
+.regen-btn {
+  position: absolute;
+  top: 8px;
+  right: 66px;
+  background: none;
+  border: 1px solid var(--data-green);
+  color: var(--data-green);
+  font-size: 12px;
+  width: 22px;
+  height: 22px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.85;
+  transition: opacity 0.15s, background 0.15s, color 0.15s;
+  line-height: 1;
+  padding: 0;
+}
+.bubble:hover .regen-btn { opacity: 1; }
+.regen-btn:hover {
+  background: var(--data-green);
   color: #000;
 }
 
@@ -1868,11 +2085,46 @@ button.matrix-file-card:hover,
   padding: 3px 8px;
   border: 1px solid var(--data-yellow);
   border-radius: 2px;
-  white-space: nowrap;
+  max-width: 200px;
+  line-height: 1.35;
+  cursor: help;
 }
 .order-next {
   color: var(--data-blue);
   font-size: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.order-last {
+  color: var(--data-green);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+.order-last.never { color: #666; }
+
+/* Last-output viewer */
+.order-output-card { width: 640px; }
+.order-output-meta {
+  color: var(--data-yellow);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.14em;
+}
+.order-output-body {
+  background: #06060e;
+  border: 1px solid #2a2a2a;
+  border-radius: 2px;
+  color: #cfd2d6;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  margin: 0;
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .order-actions { display: flex; gap: 6px; }
 .order-btn {
@@ -1948,6 +2200,61 @@ button.matrix-file-card:hover,
   font-size: 11px;
   color: var(--data-yellow);
   letter-spacing: 0.15em;
+}
+
+/* Live human-readable cron preview + quick presets */
+.orders-cron-preview {
+  margin: -2px 0 2px;
+  padding: 5px 9px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  border-left: 3px solid #2a2a2a;
+  background: #06060e;
+  min-height: 14px;
+}
+.orders-cron-preview::before {
+  content: '▸ ';
+  opacity: 0.7;
+}
+.orders-cron-preview.valid {
+  color: var(--data-teal);
+  border-left-color: var(--data-teal);
+}
+.orders-cron-preview.invalid {
+  color: var(--data-red);
+  border-left-color: var(--data-red);
+}
+.orders-cron-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 4px;
+}
+.orders-cron-presets-label {
+  color: var(--data-yellow);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  opacity: 0.8;
+}
+.orders-cron-preset {
+  background: #0a0a14;
+  border: 1px solid #2a2a2a;
+  color: var(--data-teal);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 3px 8px;
+  border-radius: 2px;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s;
+}
+.orders-cron-preset:hover {
+  border-color: var(--data-teal);
+  color: #fff;
 }
 .orders-dialog-actions {
   display: flex;
@@ -2508,6 +2815,8 @@ body:not(.theme-event-horizon) .chats-wrapper.chats-reorderable > .chat-pane { b
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  /* Positioning context for the drag-and-drop attach overlay. */
+  position: relative;
 }
 /* A class selector outranks the UA [hidden] rule, so without this the
    "closed" main pane stays rendered — leaving two panes stacked in a
