@@ -60,21 +60,34 @@ this repository which commits a human chose to accept.
 
 ## Current state
 
-Verified against the GitHub API on 2026-10-31.
+Verified against the GitHub API on 2026-12-10.
 
 | | |
 |---|---|
 | Opened by the loop | 38 |
-| Reviewed and merged | 7 |
-| Open, awaiting review | 31 |
-| Closed without merging | 0 |
+| Reviewed and merged | 14 |
+| Reviewed and declined | 24 |
+| Open, awaiting review | 0 |
 
-Of the 31 open pull requests, **19 still apply to `main` cleanly and 12 now
-conflict.** The conflicts are not defects in those branches. Each was cut from
-`main` on its own date, and as reviewed work merged, later branches touching the
-same chat and dashboard files drifted out of date. Clearing a conflicting one means
-rebasing it before merge, which is the ordinary cost of generating in parallel and
-reviewing in series.
+The backlog was cleared on 2026-12-10. The 31 pull requests that had been
+waiting were each re-checked against the current `main`, which had moved a long
+way since July and August.
+
+- **Merged (7):** #9, #22 and #24 (code blocks, headings, quotes, numbered lists
+  and tables in chat), #20 (retry, trimmed to appear only on failed replies),
+  #27 (plain-English schedules for Standing Orders), #28 (drag-and-drop
+  attachments) and #36 (last run and output for Standing Orders). Three of them
+  rewrote the same function, so they were combined by hand, conflicts were
+  resolved, and the chat renderer was tested against injection before merge.
+  See [#57](https://github.com/huntermixhunter/D.A.T.A/pull/57).
+- **Declined (24):** most added controls the dashboard did not need. Three were
+  superseded by features built after they were opened: a tab-title unread count
+  (the pane status system already does it), a reduce-motion toggle (the OS
+  setting is already honored), and a per-message quote button.
+
+Declining is not a failure of the loop. A generator that proposes more than is
+worth shipping, paired with a reviewer who says no, is the system working as
+designed.
 
 The loop has been **paused since 2026-08-15**, by owner decision, so review can
 catch up with generation. It did not break and it was not abandoned. The scheduled
