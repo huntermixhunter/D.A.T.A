@@ -8855,6 +8855,12 @@ def auto_recall_hint(user_message: str, scope: str = "all",
         "relevant, and call search_history if you need the full context; ignore "
         "the rest. Do not mention this block unless it helped.\n"
         + "\n".join(lines)
+        # Explicit terminator. On a pane's first turn there is no recent-
+        # conversation block, so the user's message follows this block bare
+        # and unlabeled. When a recall bullet quoted a near-identical earlier
+        # message, the model could not tell where the recall ended and the real
+        # message began, and answered that the message "arrived empty".
+        + "\n[end of auto-recall. The user's actual message follows below.]"
     )
 
 
