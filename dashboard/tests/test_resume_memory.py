@@ -31,6 +31,7 @@ import re
 import shutil
 import tempfile
 import threading
+import types
 import time
 import unittest
 from pathlib import Path
@@ -58,6 +59,7 @@ def fresh_ns(archive_path: Path) -> dict:
         "_history_state": threading.local(), "_histories_by_path": {},
         "_archive_lock": threading.Lock(),
         "CONVERSATION_ARCHIVE_FILE": archive_path,
+        "_safety": types.SimpleNamespace(no_archive=lambda: False),   # Safety, No chat archive: off
     }
     exec(compile(ARCHIVE_SRC, "bridge_server.py:archive", "exec"), ns)
     exec(compile(RESUME_SRC, "bridge_server.py:resume", "exec"), ns)

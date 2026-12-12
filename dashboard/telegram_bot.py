@@ -14,6 +14,15 @@ from remote_access import SetupError
 _default_bot = None
 
 
+def _safety_lockdown():
+    """True while Settings, Safety lockdown is on: no Telegram traffic."""
+    try:
+        import safety_guard
+        return safety_guard.lockdown()
+    except Exception:
+        return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -138,6 +147,9 @@ class TelegramBot:
             return
         if not self._config().get("enabled"):
             return
+        if _safety_lockdown():
+            self.error = "Telegram is off while Safety lockdown is on."
+            return
         self.stop_event = threading.Event()
         self.error = ""
         self.started_at = time.time()
@@ -148,6 +160,7 @@ class TelegramBot:
     def _still_current(self, config):
         current = self._config()
         return (not self.stop_event.is_set() and current.get("enabled")
+                and not _safety_lockdown()
                 and current.get("token") == config.get("token")
                 and current.get("chat_id") == config.get("chat_id"))
 
@@ -219,6 +232,9 @@ class TelegramBot:
             config = self._config()
             if not config.get("enabled"):
                 return
+            if _safety_lockdown():
+                self.error = "Telegram is off while Safety lockdown is on."
+                return
             try:
                 updates = api(config["token"], "getUpdates", {"offset": config.get("offset", 0),
                     "timeout": 5, "limit": 20, "allowed_updates": ["message"]})
@@ -242,7 +258,7 @@ class TelegramBot:
 def notify(text, source_profile):
     """Deliver only results originating from the paired, still-active profile."""
     bot = _default_bot
-    if not bot:
+    if not bot or _safety_lockdown():
         return False
     config = bot._config()
     if (not source_profile or not config.get("chat_id")

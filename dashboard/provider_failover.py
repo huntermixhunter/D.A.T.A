@@ -250,6 +250,11 @@ _state = {
     "limited": {},
     "last_failover": None,
     "backup": BACKUP_AUTO,
+    # Spend guard: never start or continue a Claude or Codex turn once a
+    # subscription window reads at or above stop_pct, so a plan with paid
+    # extra usage or workspace credits switched on never runs onto them.
+    "spend_guard": True,
+    "stop_pct": 100,
 }
 _meter = {"claude": {}, "codex": {}}
 
@@ -267,6 +272,8 @@ def init(state_file: Path) -> None:
             _state["last_failover"] = data.get("last_failover")
             backup = data.get("backup") or BACKUP_AUTO
             _state["backup"] = backup if backup == BACKUP_AUTO or family(backup) else BACKUP_AUTO
+            _state["spend_guard"] = bool(data.get("spend_guard", True))
+            _state["stop_pct"] = _clean_stop_pct(data.get("stop_pct", 100))
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -294,6 +301,79 @@ def set_enabled(on: bool) -> None:
     with _lock:
         _state["enabled"] = bool(on)
     _save()
+
+
+# ── Spend guard ─────────────────────────────────────────────────────────────
+# Stop points offered in Settings. 100 = the plan's included usage, nothing
+# more. Lower values leave a margin, because a reading only updates after a
+# model response, so one request can already be in flight when it lands.
+STOP_PCT_CHOICES = (80, 90, 95, 100)
+GUARDED_FAMILIES = ("claude", "codex")
+
+
+def _clean_stop_pct(v) -> int:
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return 100
+    return v if v in STOP_PCT_CHOICES else 100
+
+
+def spend_guard_on() -> bool:
+    return bool(_state.get("spend_guard", True))
+
+
+def stop_pct() -> int:
+    return _clean_stop_pct(_state.get("stop_pct", 100))
+
+
+def set_spend_guard(on: bool | None = None, pct=None) -> None:
+    with _lock:
+        if on is not None:
+            _state["spend_guard"] = bool(on)
+        if pct is not None:
+            if _clean_stop_pct(pct) != pct:
+                raise ValueError(f"stop point must be one of {STOP_PCT_CHOICES}")
+            _state["stop_pct"] = int(pct)
+    _save()
+
+
+def _limit_pct() -> int:
+    """Reading at which a window counts as full: the guard's stop point when
+    the guard is on, otherwise the plan's own 100%."""
+    return stop_pct() if spend_guard_on() else 100
+
+
+def guard_blocks(fam: str | None) -> dict | None:
+    """{reason, resets_at} when the spend guard forbids a turn on `fam` right
+    now, else None. Only Claude and Codex carry paid overage, so only they
+    are guarded; Gemini runs on its free tier and Ollama is local."""
+    if not spend_guard_on() or fam not in GUARDED_FAMILIES:
+        return None
+    with _lock:
+        m = dict(_meter.get(fam) or {})
+    pct = stop_pct()
+    full = [w for w in m.get("windows") or [] if w.get("live") and w.get("pct", 0) >= pct]
+    if full:
+        w = max(full, key=lambda x: x.get("pct", 0))
+        return {"reason": f"{FAMILY_LABEL[fam]}'s {w['label'].lower()} window is at "
+                          f"{w.get('pct', 0)}% (the spend guard stops at {pct}%)",
+                "resets_at": w.get("resets_at")}
+    if fam == "codex" and m.get("limit_reached"):
+        return {"reason": "Codex reports its plan limit is reached", "resets_at": None}
+    if fam == "claude" and m.get("using_overage"):
+        return {"reason": "Claude reports it is running on paid extra usage",
+                "resets_at": None}
+    return None
+
+
+def guard_stop_text(fam: str, block: dict) -> str:
+    when = _fmt_time(block.get("resets_at"))
+    reason = block.get("reason") or f"{FAMILY_LABEL.get(fam, fam)} reached the stop point"
+    return (f"*Spend guard: {reason}"
+            f"{', resetting ' + when if when else ''}. DATA stopped here so this reply "
+            "cannot run on paid credits or extra usage. Pick another model, wait for the "
+            "reset, or change the stop point in Settings, Safety.*")
 
 
 def backup_choice() -> str:
@@ -399,7 +479,7 @@ def _maybe_clear_from_meter(fam: str) -> None:
         return
     if float(m.get("updated_at") or 0) <= float(entry.get("since") or 0):
         return
-    if all(not w.get("live") or w.get("pct", 0) < 100 for w in m["windows"]):
+    if all(not w.get("live") or w.get("pct", 0) < _limit_pct() for w in m["windows"]):
         clear_limited(fam, "(meter shows room again)")
 
 
@@ -440,6 +520,21 @@ def note_claude_rate_event(info: dict) -> dict | None:
         if windows:
             _set_meter("claude", windows=windows, updated_at=time.time(), source="turn",
                        signed_in=True, error=None)
+    elif info.get("utilization") is not None and info.get("rateLimitType") in dict(_CLAUDE_WINDOW_LABELS):
+        # Older event shape: one window per event, utilization 0-1.
+        u = float(info["utilization"])
+        key = info["rateLimitType"]
+        with _lock:
+            prev = [w for w in (_meter.get("claude") or {}).get("windows") or [] if w.get("id") != key]
+        prev.append({"id": key, "label": dict(_CLAUDE_WINDOW_LABELS)[key],
+                     "pct": round(u * 100 if u <= 1.0 else u),
+                     "resets_at": _iso_to_epoch(info.get("resetsAt")), "live": True})
+        _set_meter("claude", windows=prev, updated_at=time.time(), source="turn",
+                   signed_in=True, error=None)
+    if "isUsingOverage" in info or "overageInUse" in info:
+        # Paid extra usage covering the turn (the plan limit is used up and
+        # extra usage is switched on): the spend guard stops the turn on this.
+        _set_meter("claude", using_overage=bool(info.get("isUsingOverage") or info.get("overageInUse")))
     if str(info.get("status", "")).lower() == "rejected":
         kind = str(info.get("rateLimitType") or "usage").replace("_", "-")
         kind = {"five-hour": "5-hour", "seven-day": "weekly"}.get(kind, kind)
@@ -447,6 +542,12 @@ def note_claude_rate_event(info: dict) -> dict | None:
                 "label": f"{kind} limit"}
     _maybe_clear_from_meter("claude")
     return None
+
+
+def guard_limit(block: dict) -> dict:
+    """A limit record for a spend-guard stop, in the shape TurnCtx takes."""
+    return {"kind": "spend guard", "resets_at": block.get("resets_at"),
+            "label": "spend guard stop point", "reason": block.get("reason", "")}
 
 
 def refresh_claude(exe: str | None = None, timeout: float = 25.0) -> dict:
@@ -626,6 +727,91 @@ def refresh_codex(exe: str | None = None, check_login: bool = True) -> dict:
     return snapshot()["codex"]
 
 
+class CodexSpendWatch:
+    """Stops a running Codex turn when the spend guard trips.
+
+    `codex exec --json` does not report rate limits on stdout, but Codex
+    writes a `rate_limits` reading into the turn's session file after every
+    model response. This tails that file while the turn runs, feeds the
+    meter, and calls `kill` once a window reaches the stop point, before the
+    next request can land on paid credits. The runner reads `tripped`
+    afterwards and records the stop on its own thread."""
+
+    def __init__(self, kill, poll: float = 1.0):
+        self._kill = kill
+        self._poll = poll
+        self._started = time.time()
+        self._thread_id: str | None = None
+        self._path: Path | None = None
+        self._offset = 0
+        self._stop = threading.Event()
+        self.tripped: dict | None = None
+        self._t = threading.Thread(target=self._loop, name="codex-spend-watch", daemon=True)
+
+    def start(self) -> "CodexSpendWatch":
+        if spend_guard_on():
+            self._t.start()
+        return self
+
+    def set_thread(self, thread_id: str) -> None:
+        if isinstance(thread_id, str) and re.fullmatch(r"[0-9A-Za-z\-]{8,80}", thread_id):
+            self._thread_id = thread_id
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _find(self) -> Path | None:
+        for path in _newest_codex_sessions(limit=12):
+            try:
+                if self._thread_id:
+                    if self._thread_id in path.name:
+                        return path
+                elif path.stat().st_mtime >= self._started - 2:
+                    return path
+            except OSError:
+                continue
+        return None
+
+    def _read_new(self) -> None:
+        try:
+            with open(self._path, "rb") as fh:
+                fh.seek(self._offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        self._offset += end + 1
+        for raw in chunk[:end].decode("utf-8", errors="replace").splitlines():
+            if '"rate_limits"' not in raw:
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            rl = (ev.get("payload") or {}).get("rate_limits")
+            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                note_codex_rate_limits(rl, _iso_to_epoch(ev.get("timestamp")))
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._poll):
+            if self._path is None:
+                self._path = self._find()
+                if self._path is None:
+                    continue
+            self._read_new()
+            block = guard_blocks("codex")
+            if block:
+                self.tripped = block
+                log.warning(f"[SPEND-GUARD] stopping a running Codex turn: {block['reason']}")
+                try:
+                    self._kill()
+                except Exception as e:
+                    log.warning(f"[SPEND-GUARD] could not stop Codex: {e!r}")
+                return
+
+
 def _meter_blocks(fam: str) -> str | None:
     """Reason the family cannot take a handoff, or None if it can."""
     if fam not in _meter:
@@ -634,11 +820,14 @@ def _meter_blocks(fam: str) -> str | None:
         m = dict(_meter.get(fam) or {})
     if m.get("signed_in") is False:
         return f"{FAMILY_LABEL[fam]} is signed out"
-    full = [w for w in m.get("windows") or [] if w.get("live") and w.get("pct", 0) >= 100]
+    lim = _limit_pct()
+    full = [w for w in m.get("windows") or [] if w.get("live") and w.get("pct", 0) >= lim]
     if full:
-        return f"{FAMILY_LABEL[fam]} {full[0]['label'].lower()} window is at 100%"
+        return f"{FAMILY_LABEL[fam]} {full[0]['label'].lower()} window is at {full[0].get('pct', 0)}%"
     if fam == "codex" and m.get("limit_reached"):
         return "Codex reports its limit is reached"
+    if fam == "claude" and spend_guard_on() and m.get("using_overage"):
+        return "Claude reports it is running on paid extra usage"
     return None
 
 
@@ -654,9 +843,13 @@ def snapshot(default_provider: str | None = None) -> dict:
     for fam in ("claude", "codex"):
         meter[fam]["limited"] = limited.get(fam)
         meter[fam]["blocked_reason"] = _meter_blocks(fam)
+    for fam in GUARDED_FAMILIES:
+        meter[fam]["guard_block"] = guard_blocks(fam)
     out = {"enabled": bool(st.get("enabled", True)), "claude": meter["claude"],
            "codex": meter["codex"], "last_failover": st.get("last_failover"), "now": now,
-           "limited": limited, "backup": st.get("backup") or BACKUP_AUTO}
+           "limited": limited, "backup": st.get("backup") or BACKUP_AUTO,
+           "spend_guard": {"enabled": spend_guard_on(), "stop_pct": stop_pct(),
+                           "choices": list(STOP_PCT_CHOICES)}}
     if default_provider:
         target = backup_for(default_provider, default_provider)
         out.update({"default": default_provider, "default_family": family(default_provider),
@@ -917,9 +1110,29 @@ def run_turn(provider_id: str, message: str, project_path: str, sse, *,
         else:
             sse("thinking", text.strip().strip("*"))
 
-    # 1. Known limit: route straight to the takeover model until the reset.
+    # 0. Spend guard: a window at the stop point means this provider may only
+    # continue on paid credits or extra usage. Hand the turn to a backup that
+    # still has room, or stop before anything runs.
     pid = provider_id
-    until = limited_until(fam) if enabled() else None
+    block = guard_blocks(fam)
+    if block:
+        target = pick(provider_id) if enabled() else None
+        reason = can_take(target) if target else None
+        if target and not reason:
+            note(f"*Spend guard: {block['reason']}, so {label(family(target), target)} "
+                 "is answering.*\n\n")
+            pid = target
+            tried.add(family(target) or target)
+            _record_failover(provider_id, target, "spend guard")
+        else:
+            log.warning(f"[SPEND-GUARD] stopped a {fam} turn: {block['reason']}")
+            sse("token", guard_stop_text(fam, block))
+            sse("meta", json.dumps({"input_tokens": 0, "output_tokens": 0}))
+            sse("done", "")
+            return provider_id
+
+    # 1. Known limit: route straight to the takeover model until the reset.
+    until = limited_until(fam) if enabled() and pid == provider_id else None
     if until:
         target = pick(provider_id)
         reason = can_take(target) if target else "no backup model"
@@ -980,9 +1193,12 @@ def run_turn(provider_id: str, message: str, project_path: str, sse, *,
         lim_label = ctx.limit.get("label", "usage limit")
         when = _fmt_time(ctx.limit.get("resets_at"))
         if not ctx.handoff_to:
-            sse("token", f"\n\n*{from_label} hit its {lim_label}"
-                         f"{' (resets ' + when + ')' if when else ''}. Failover skipped: "
-                         f"{ctx.skip_reason}.*")
+            if ctx.limit.get("kind") == "spend guard" and ctx.family:
+                sse("token", "\n\n" + guard_stop_text(ctx.family, ctx.limit))
+            else:
+                sse("token", f"\n\n*{from_label} hit its {lim_label}"
+                             f"{' (resets ' + when + ')' if when else ''}. Failover skipped: "
+                             f"{ctx.skip_reason}.*")
             for ev, txt in held:
                 sse(ev, txt)
             break

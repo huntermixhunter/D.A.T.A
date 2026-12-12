@@ -12282,6 +12282,7 @@ function _usageProviderHtml(name, m) {
   if (m.limited) { state = 'LIMITED'; cls = 'bad'; }
   else if (m.signed_in === false) { state = 'SIGNED OUT'; cls = 'bad'; }
   else if (m.blocked_reason) { state = 'FULL'; cls = 'warn'; }
+  else if (m.guard_block) { state = 'GUARD STOP'; cls = 'warn'; }
   else if (!m.windows || !m.windows.length) { state = m.error ? 'NO DATA' : '...'; cls = 'dim'; }
   // Signed out: old readings would only mislead, so show just the hint.
   const rows = (m.signed_in === false ? [] : (m.windows || [])).map(w => {
@@ -12353,6 +12354,18 @@ function _renderUsage(u) {
   } else if (_usageLastFailoverAt === null) {
     _usageLastFailoverAt = 0;
   }
+  const sg = u.spend_guard;
+  if (sg) {
+    const pct = Number(sg.stop_pct) || 100;
+    const stopped = !!((u.claude && u.claude.guard_block) || (u.codex && u.codex.guard_block));
+    if (sg.enabled) {
+      const tone = stopped ? 'warn' : 'ok';
+      const label = stopped ? `SPEND GUARD · STOP (${pct}%)` : `SPEND GUARD ON · ${pct}%`;
+      line += `<div class="usage-guard-row"><button type="button" class="usage-guard-btn ${tone}" onclick="openSettingsTab('safety')" title="Spend guard stops Claude and ChatGPT at ${pct}% usage so they cannot run on paid credits. Click to open Settings, Safety.">${escapeHtml(label)}</button></div>`;
+    } else {
+      line += `<div class="usage-guard-row"><button type="button" class="usage-guard-btn off" onclick="toggleSpendGuardQuick(true)" title="Turn on Spend guard so Claude and ChatGPT stop at ${pct}% usage instead of spending paid credits.">TURN ON SPEND GUARD</button></div>`;
+    }
+  }
   fo.innerHTML = line;
   const tog = document.getElementById('failover-toggle');
   if (tog) tog.checked = !!u.enabled;
@@ -12411,6 +12424,24 @@ async function setFailover(on) {
   }
 }
 
+async function toggleSpendGuardQuick(on) {
+  try {
+    const res = await fetch(`${API_BASE}/safety`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Data-Request': '1' },
+      body: JSON.stringify({ spend_guard: !!on }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    await fetchUsage();
+    if (typeof loadSafety === 'function') loadSafety();
+    addLog(`Spend guard ${on ? 'on' : 'off'}`);
+  } catch (e) {
+    addLog(`Spend guard switch failed: ${e.message || e}`);
+    fetchUsage();
+  }
+}
+
 // ── Init ──────────────────────────────────────────────────
 addLog('Dashboard initialized');
 addLog('DATA interface online');
@@ -12453,6 +12484,7 @@ function openSettings() {
   _settingsLoadCrew();
   _settingsLoadMemory();
   _settingsLoadConvo();
+  if (typeof loadSafety === 'function') loadSafety();
 }
 function closeSettings() {
   if (typeof RemoteAccessUI !== 'undefined') RemoteAccessUI.hide();
@@ -12483,6 +12515,7 @@ function settingsTab(name) {
   // Account state is fetched when the tab is opened, not on every Settings
   // open, so a signed-out dashboard never makes the request at all.
   if (name === 'account') _settingsLoadAccount();
+  if (name === 'safety' && typeof loadSafety === 'function') loadSafety();
 }
 
 // Open Settings directly on a given tab (e.g. from the provider menu)

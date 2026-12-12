@@ -84,3 +84,20 @@
   letter-spacing: 0.08em;
 }
 .usage-toggle input { width: 16px; height: 16px; accent-color: var(--data-orange); cursor: pointer; }
+.usage-guard-row { margin-top: 2px; }
+.usage-guard-btn {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  padding: 2px 7px;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid var(--edge-1);
+  background: none;
+  color: var(--data-text-dim);
+}
+.usage-guard-btn.ok { color: var(--data-bg); background: var(--data-green); border-color: var(--data-green); }
+.usage-guard-btn.warn { color: var(--data-bg); background: var(--data-yellow); border-color: var(--data-yellow); }
+.usage-guard-btn.off { color: var(--data-bg); background: var(--data-orange); border-color: var(--data-orange); font-weight: 700; }
+.usage-guard-btn:hover { filter: brightness(1.08); }
+.usage-guard-btn:focus-visible { outline: 2px solid var(--data-orange); outline-offset: 1px; }

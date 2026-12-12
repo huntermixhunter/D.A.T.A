@@ -1,0 +1,151 @@
+/* Settings > Safety panel (safety_settings.js). Theme-neutral: inherits text
+   color and reads shared theme variables so it matches Minimal and Cyber. */
+
+.safety-gap {
+  margin-top: 12px;
+}
+
+.safety-note {
+  opacity: 0.78;
+}
+
+.safety-sub-toggle {
+  display: flex;
+  width: fit-content;
+  margin-top: 8px;
+  margin-left: 22px;
+}
+
+.safety-sub-toggle.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.safety-sub-toggle.is-disabled input {
+  cursor: not-allowed;
+}
+
+.safety-engines {
+  margin: 6px 0 14px 18px;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--data-text-dim, #8a90a0);
+}
+
+.safety-engines li {
+  margin-bottom: 4px;
+}
+
+.safety-engines b {
+  color: var(--data-text, #cfd3dc);
+}
+
+.safety-log {
+  border: 1px solid rgba(var(--accent-rgb, 255, 153, 0), 0.25);
+  background: var(--surf-well, rgba(var(--accent-rgb, 255, 153, 0), 0.04));
+  border-radius: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.safety-log-empty {
+  color: var(--data-text-dim, #8a90a0);
+  padding: 4px 2px;
+}
+
+.safety-log-row {
+  padding: 6px 2px;
+  border-bottom: 1px solid rgba(var(--accent-rgb, 255, 153, 0), 0.12);
+}
+
+.safety-log-row:last-child {
+  border-bottom: none;
+}
+
+.safety-log-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.safety-log-kind {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--data-bg, #000);
+  background: var(--data-yellow, #ffcc00);
+}
+
+.safety-log-kind.injection {
+  background: var(--data-red, #ff4444);
+}
+
+.safety-log-kind.blocked {
+  background: var(--data-orange, #ff9900);
+}
+
+.safety-log-kind.refused {
+  background: var(--data-yellow, #ffcc00);
+}
+
+.safety-log-meta {
+  color: var(--data-text, #cfd3dc);
+  font-weight: 600;
+}
+
+.safety-log-time {
+  margin-left: auto;
+  color: var(--data-text-dim, #8a90a0);
+  font-size: 10px;
+}
+
+.safety-log-detail {
+  color: var(--data-text-dim, #8a90a0);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.safety-status-ok {
+  color: var(--data-green, #44ff88);
+}
+
+.safety-status-warn {
+  color: var(--data-yellow, #ffcc00);
+}
+
+.safety-status-err {
+  color: var(--data-red, #ff4444);
+}
+
+.safety-secure {
+  border: 1px solid var(--data-border, #2c3240);
+  border-radius: 6px;
+  padding: 12px 14px 10px;
+  margin-bottom: 18px;
+}
+
+.safety-secure.is-on {
+  border-color: var(--data-green, #44ff88);
+}
+
+.safety-secure .settings-h {
+  margin-top: 0;
+}
+
+.safety-secure-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}

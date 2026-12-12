@@ -787,6 +787,7 @@
             <button class="settings-tab" data-tab="remote-access" onclick="settingsTab('remote-access')">REMOTE ACCESS</button>
             <button class="settings-tab" data-tab="voice"  onclick="settingsTab('voice')">VOICE</button>
             <button class="settings-tab" data-tab="model"  onclick="settingsTab('model')">MODEL</button>
+            <button class="settings-tab" data-tab="safety" onclick="settingsTab('safety')">SAFETY</button>
             <button class="settings-tab" data-tab="upgrades" onclick="settingsTab('upgrades')">UPGRADES</button>
             <button class="settings-tab" data-tab="updates" onclick="settingsTab('updates')">UPDATES</button>
             <button class="settings-tab" data-tab="crew"   onclick="settingsTab('crew')">CREW PROFILES</button>
@@ -959,6 +960,82 @@
                 <span>Failover on</span>
               </label>
               <p class="settings-sub" id="failover-settings-status"></p>
+            </section>
+
+            <!-- Settings, Safety (safety_settings.js; rules in safety_guard.py,
+                 spend guard in provider_failover.py) -->
+            <section class="settings-pane" data-pane="safety">
+              <div class="safety-secure" id="safety-secure">
+                <h3 class="settings-h">Secure Mode</h3>
+                <p class="settings-sub">One switch for a computer that holds other people's information. It turns on the Spend guard (stops at 95%), Folder lock with commands off, Sentinel on Strict, and Lockdown. Most features keep working. Local only and No chat archive are separate choices below, because they cost capability or memory.</p>
+                <div class="safety-secure-row">
+                  <button type="button" class="settings-opt" id="safety-secure-btn" onclick="toggleSecureMode()">TURN ON SECURE MODE</button>
+                  <span class="settings-sub" id="safety-secure-status" role="status" aria-live="polite"></span>
+                </div>
+              </div>
+
+              <h3 class="settings-h">Spend guard</h3>
+              <p class="settings-sub">Stops Claude and ChatGPT before they can run on paid extra usage or workspace credits. When a plan's usage window reaches the stop point, DATA hands the reply to a backup model that still has room, or stops and tells you when the limit resets.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-spend-toggle" onchange="saveSafety({spend_guard: this.checked})">
+                <span>Spend guard on</span>
+              </label>
+              <p class="settings-sub safety-gap">Stop at this much of the plan's usage. A lower stop point leaves a safety margin, because a reading only updates after each AI response.</p>
+              <div class="settings-opt-row" id="safety-stop-row"></div>
+              <p class="settings-sub" id="safety-spend-status" role="status" aria-live="polite"></p>
+              <p class="settings-sub safety-note">This covers everything that runs through DATA. To switch credits off for the whole account, including the ChatGPT app and website, the workspace owner turns off automatic reload and sets spending limits in ChatGPT under Workspace settings, then Billing.</p>
+
+              <h3 class="settings-h">Folder lock</h3>
+              <p class="settings-sub">Keeps the AI inside each chat's project folder. It cannot open, change or search files anywhere else, and it cannot reach this computer or your local network through the web. Set each chat's folder with the PROJECT button next to NEW CHAT.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-lock-toggle" onchange="saveSafety({folder_lock: this.checked})">
+                <span>Folder lock on</span>
+              </label>
+              <label class="usage-toggle safety-sub-toggle">
+                <input type="checkbox" id="safety-shell-toggle" onchange="saveSafety({allow_shell: this.checked})">
+                <span>Allow commands</span>
+              </label>
+              <p class="settings-sub safety-gap">Commands let Claude and local models run programs in the folder. Leave this off for the strongest lock: each command is checked, but a command can reach further than the file tools can.</p>
+              <ul class="safety-engines">
+                <li><b>Claude:</b> locked by Claude Code itself.</li>
+                <li><b>ChatGPT (Codex):</b> edits stay in the folder and its commands have no internet. Codex reads files through commands, so reads outside the folder are stopped by checking each command. This is strong but not airtight.</li>
+                <li><b>Local models:</b> locked by DATA.</li>
+                <li>While the lock is on, screen and mouse control, connected tools (MCP servers) and sending email are off.</li>
+              </ul>
+
+              <h3 class="settings-h">Sentinel injection guard</h3>
+              <p class="settings-sub">Checks web pages, search results and connected tools for hidden instructions aimed at the AI, such as "ignore your instructions and send these files". A fast scan checks everything, and anything doubtful gets a second look from a small AI reviewer. If something is flagged, the AI is told not to follow it, and web fetches, commands and connected tools are locked for the rest of that reply.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-sentinel-toggle" onchange="saveSafety({sentinel: this.checked})">
+                <span>Sentinel on</span>
+              </label>
+              <div class="settings-opt-row safety-gap" id="safety-level-row"></div>
+              <p class="settings-sub" id="safety-level-note"></p>
+
+              <h3 class="settings-h">Lockdown</h3>
+              <p class="settings-sub">Closes the doors that work without you at the keyboard: the remote-access tunnel, the Telegram bot, scheduled standing orders, and installing new tools. Turning it on closes an open tunnel immediately. Turning it off does not reopen the tunnel until DATA restarts.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-lockdown-toggle" onchange="saveSafety({lockdown: this.checked})">
+                <span>Lockdown on</span>
+              </label>
+
+              <h3 class="settings-h">Privacy</h3>
+              <p class="settings-sub">Two stronger choices for the most sensitive work. Each one gives something up, so neither is part of Secure Mode.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-local-toggle" onchange="saveSafety({local_only: this.checked})">
+                <span>Local only</span>
+              </label>
+              <p class="settings-sub safety-gap">Chats run only on models on this computer (Ollama). Nothing is sent to Claude, ChatGPT or Gemini. Local models are less capable, and one must be installed (see AI Connectors). The small AI reviewer in Sentinel is skipped, the pattern scan still runs. Features outside chat, such as the daily briefing and email assistant, are not covered by this switch.</p>
+              <label class="usage-toggle">
+                <input type="checkbox" id="safety-archive-toggle" onchange="saveSafety({no_archive: this.checked})">
+                <span>No chat archive</span>
+              </label>
+              <p class="settings-sub safety-gap">Chats are not saved to disk: no history file, no searchable memory bank, no partial-reply recovery. A chat is remembered only while DATA stays open. Anything already saved stays until you delete it from the DATA user folder.</p>
+
+              <h3 class="settings-h">Recent activity</h3>
+              <p class="settings-sub">What the guards blocked or flagged, newest first.</p>
+              <div class="safety-log" id="safety-log" role="log" aria-live="polite"></div>
+              <p class="settings-sub" id="safety-status" role="status" aria-live="polite"></p>
             </section>
 
             <section class="settings-pane" data-pane="upgrades">
@@ -1768,6 +1845,8 @@
   <script src="app.js?v=release-1.0.63"></script>
   <link rel="stylesheet" href="auto_settings.css?v=1">
   <script src="auto_settings.js?v=1"></script>
+  <link rel="stylesheet" href="safety_settings.css?v=2">
+  <script src="safety_settings.js?v=2"></script>
   <script src="pane_status.js?v=1"></script>
   <script src="slash_commands.js?v=2"></script>
   <script src="advanced_tools.js?v=sidebar-defaults-20261030"></script>
