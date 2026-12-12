@@ -11064,6 +11064,116 @@ setInterval(() => {
   if (document.visibilityState === 'visible') _replayMissedJobReports();
 }, 15000);
 
+// Point an existing chat pane (main or secondary) at a new project folder.
+// Shared by the bridge's project_rooted event (the assistant's set_project_path
+// marker) and the PROJECT button's changePaneProject(). `nodes` is the scanned
+// file tree for the new folder (optional).
+function _applyPaneReroot(wsId, ws, newPath, newName, nodes) {
+  const isMain = !!ws?.isMain;
+
+  // 1. Update the in-memory workspace so the next /chat request
+  //    sends the NEW project_path rather than the old one.
+  ws.path = newPath;
+  ws.name = newName;
+  if (Array.isArray(nodes)) ws.projectNodes = nodes;
+
+  // 2. Refresh the pane header. The main pane's header has a fixed id;
+  //    secondary panes use the per-workspace id pattern.
+  const header = document.getElementById(isMain ? 'pane-main-header' : `pane-ws${wsId}-header`);
+  if (header) {
+    const nameEl = header.querySelector('.pane-name');
+    const pathEl = header.querySelector('.pane-path');
+    if (nameEl) nameEl.textContent = newName.toUpperCase();
+    if (pathEl) pathEl.textContent = newPath;
+  }
+
+  // 3. Refresh the matrix tab label (preserves the close button).
+  const tab = document.getElementById(`mtab-ws${wsId}`);
+  if (tab) {
+    const closeBtn = tab.querySelector('.tab-close-x');
+    tab.textContent = newName + ' ';
+    if (closeBtn) tab.appendChild(closeBtn);
+  }
+
+  // 4. Refresh the path label inside the matrix subpanel controls.
+  const sub = document.getElementById(`msub-ws${wsId}`);
+  if (sub) {
+    const pathSpan = sub.querySelector('.matrix-controls span');
+    if (pathSpan) pathSpan.textContent = newPath;
+  }
+
+  // 5. Rebuild the d3 project graph for the matrix tab with new nodes.
+  if (Array.isArray(nodes)) loadProjectGraph(wsId, newPath, nodes);
+
+  // 6. Refresh the project mini-matrix only when the re-root affected main,
+  //    otherwise we would overwrite main's tree with a secondary pane's nodes.
+  if (isMain && Array.isArray(nodes)) renderProjectMiniMatrix(nodes, newPath);
+}
+
+// PROJECT button (next to + NEW CHAT): pick a folder and re-root the chat
+// window the user was last typing in, instead of opening a new window.
+// The pristine MAIN CHANNEL (no project yet) simply adopts the folder.
+async function changePaneProject() {
+  const wsId = _lastActiveWsId;   // null = main pane
+  let ws = null;
+  if (wsId !== null) {
+    ws = _workspaces.get(wsId) || null;
+  } else {
+    for (const w of _workspaces.values()) { if (w.isMain) { ws = w; break; } }
+  }
+  const busy = ws ? (ws.isMain ? isThinking : ws.isThinking) : (wsId === null && isThinking);
+  if (busy) { addLog('Wait for this window to finish its reply before changing its project'); return; }
+
+  let picked = '';
+  try {
+    const r = await fetch(`${API_BASE}/browse`, { method: 'POST' });
+    picked = (await r.json()).path || '';
+  } catch (e) {
+    addLog('Browse failed. Bridge offline?');
+    return;
+  }
+  if (!picked) return;   // dialog cancelled
+
+  // Main pane with no project loaded yet: same flow as the first folder pick.
+  if (!ws) {
+    playDataSound('engage');
+    openProjectWorkspace(picked);
+    return;
+  }
+
+  // Scan the new folder. The main pane owns the bridge's global cwd, so it
+  // registers for real; secondary panes register_only (global cwd untouched).
+  let data;
+  try {
+    const res = await fetch(`${API_BASE}/project`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: picked, register_only: !ws.isMain }),
+    });
+    data = await res.json();
+  } catch (e) {
+    addLog('Could not load project: ' + e.message);
+    return;
+  }
+  if (data.error) { addLog('Project error: ' + data.error); return; }
+
+  const newPath = data.path || picked;
+  const newName = newPath.split(/[/\\]/).filter(Boolean).pop() || newPath;
+  const targetWsId = ws.isMain ? _mainWsId() : wsId;
+  _applyPaneReroot(targetWsId, ws, newPath, newName, data.nodes);
+  playDataSound('engage');
+  addLog(`Rooted ${ws.isMain ? 'main pane' : `pane ${newName}`} → ${newName}`);
+  const note = `Folder changed to **${newName}**. \`${newPath}\``;
+  const win = ws.isMain ? null : document.getElementById(`chat-win-ws${wsId}`);
+  if (win) appendMessageToPane(win, 'data', note, ws.crew);
+  else appendMessage('data', note);
+}
+
+function _mainWsId() {
+  for (const [id, w] of _workspaces.entries()) { if (w.isMain) return id; }
+  return null;
+}
+
 function _handleUiEvent(evt) {
   if (evt.type === 'spawn_workspaces') {
     if (!_resolvePaneTarget(evt.payload?.pane)) return;
@@ -11093,49 +11203,7 @@ function _handleUiEvent(evt) {
       return;
     }
 
-    if (targetWs && newPath) {
-      // 1. Update the in-memory workspace so the next /chat request
-      //    sends the NEW project_path rather than the old one.
-      targetWs.path = newPath;
-      targetWs.name = newName;
-      if (Array.isArray(p.nodes)) targetWs.projectNodes = p.nodes;
-
-      // 2. Refresh the pane header. The main pane's header has a fixed id;
-      //    secondary panes use the per-workspace id pattern.
-      const headerId = targetIsMain ? 'pane-main-header' : `pane-ws${targetWsId}-header`;
-      const header = document.getElementById(headerId);
-      if (header) {
-        const nameEl = header.querySelector('.pane-name');
-        const pathEl = header.querySelector('.pane-path');
-        if (nameEl) nameEl.textContent = newName.toUpperCase();
-        if (pathEl) pathEl.textContent = newPath;
-      }
-
-      // 3. Refresh the matrix tab label (preserves the close button).
-      const tab = document.getElementById(`mtab-ws${targetWsId}`);
-      if (tab) {
-        const closeBtn = tab.querySelector('.tab-close-x');
-        tab.textContent = newName + ' ';
-        if (closeBtn) tab.appendChild(closeBtn);
-      }
-
-      // 4. Refresh the path label inside the matrix subpanel controls.
-      const sub = document.getElementById(`msub-ws${targetWsId}`);
-      if (sub) {
-        const pathSpan = sub.querySelector('.matrix-controls span');
-        if (pathSpan) pathSpan.textContent = newPath;
-      }
-
-      // 5. Rebuild the d3 project graph for the matrix tab with new nodes.
-      if (Array.isArray(p.nodes)) {
-        loadProjectGraph(targetWsId, newPath, p.nodes);
-      }
-    }
-
-    // Refresh the project mini-matrix in the main pane only when the re-root
-    // affected main — otherwise we'd overwrite main's tree with a secondary
-    // pane's nodes.
-    if (targetIsMain && Array.isArray(p.nodes)) renderProjectMiniMatrix(p.nodes, newPath);
+    if (targetWs && newPath) _applyPaneReroot(targetWsId, targetWs, newPath, newName, p.nodes);
   } else if (evt.type === 'ask_options') {
     _renderAskOptions(evt.payload || {});
   } else if (evt.type === 'pane_message') {
